@@ -1,0 +1,32 @@
+[project]
+name = "transcription-pipeline"
+version = "0.1.0"
+description = "Long-form speaker-aware transcription with pyannote and Qwen"
+readme = "README.md"
+authors = [
+    { name = "SuperAIdesu", email = "tjx10011@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "pyannote-audio>=4.2.0",
+    "python-dotenv",
+    "qwen-asr>=0.0.6",
+]
+
+[project.scripts]
+transcription-pipeline = "transcription_pipeline:main"
+
+[build-system]
+requires = ["uv_build>=0.12.18,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: tests that load model weights and run inference",
+]
