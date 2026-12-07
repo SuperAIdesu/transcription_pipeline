@@ -215,7 +215,7 @@ failure on the worker.
 
 ## Python API
 
-The client is designed for a future local web GUI.
+The client is designed for the local web GUI described below.
 
 ```python
 from transcription_pipeline.client import RayTranscriptionClient
@@ -259,6 +259,56 @@ client.run(
 
 For GUI polling, `submit()` returns immediately; call `status()`/`logs()` from a
 background thread, then `fetch()` and `cleanup()` when the job succeeds.
+
+## Web GUI
+
+The optional NiceGUI frontend runs a local, single-user web console around the
+Python client:
+
+```bash
+uv sync --extra gui
+uv run --extra gui transcription-gui
+# or: uv run --extra gui python -m transcription_pipeline.gui
+```
+
+It opens `http://127.0.0.1:8080` by default. Override with:
+
+```text
+TRANSCRIPTION_GUI_HOST=127.0.0.1
+TRANSCRIPTION_GUI_PORT=8080
+TRANSCRIPTION_GUI_SHOW=0          # do not open a browser automatically
+```
+
+The GUI reads the same `.env` / environment variables as the client:
+
+- Ray address and remote root default to `TRANSCRIPTION_RAY_ADDRESS` and
+  `TRANSCRIPTION_REMOTE_ROOT`.
+- `TRANSCRIPTION_VENV_PYTHON` sets the shared `/data` worker venv.
+- `TRANSCRIPTION_CODE_DIR` can override the auto-detected `src/` directory.
+- S3 must be configured before the submit button is enabled.
+- `HF_TOKEN` is forwarded to the Ray job but is never shown in the UI.
+
+Workflow:
+
+1. Enter a local audio file or a path that exists on the cluster's shared
+   filesystem. Local files are staged through S3 automatically.
+2. Choose language, speaker constraints, hotwords, output directory, formats,
+   and optional advanced pipeline settings.
+3. Submit and follow preparation, diarization, chunking, ASR, upload, and
+   download stages from the live logs.
+4. On success the artifacts are downloaded to the local output directory and
+   verified. S3 objects and cluster scratch are then deleted automatically.
+   Local files remain.
+5. Failed jobs keep their S3/cluster artifacts for debugging; use the Cleanup
+   button when they are no longer needed.
+
+The GUI intentionally supports one active job at a time and does not keep a job
+history. A completed job can be reopened from the form with **Open local
+results** if `transcript.json` is still in its output directory.
+
+The frontend uses NiceGUI with its bundled Tailwind CSS and loads daisyUI 5 from
+the jsDelivr CDN. Audio playback is not included because the pipeline does not
+upload the source WAVs.
 
 ## Artifacts and cleanup
 

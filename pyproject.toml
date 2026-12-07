@@ -18,9 +18,17 @@ dependencies = [
     "soundfile>=0.14.0",
 ]
 
+[project.optional-dependencies]
+gui = [
+    # FastAPI 0.165.1 calls OpenTelemetry's get_logger with positional args.
+    "fastapi>=0.165.2",
+    "nicegui>=4.1.0,<5",
+]
+
 [project.scripts]
 transcription-pipeline = "transcription_pipeline:main"
 transcription-pipeline-setup-env = "transcription_pipeline.setup_env:main"
+transcription-gui = "transcription_pipeline.gui:main"
 
 [build-system]
 requires = ["uv_build>=0.12.18,<0.13.0"]
