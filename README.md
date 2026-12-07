@@ -68,8 +68,7 @@ ray job submit --address http://localhost:8265 \
   --working-dir src \
   -- python -m transcription_pipeline.setup_env \
        --dest /data/venvs/transcription-2.56.1 \
-       --cache-dir /data/venvs/uv-cache \
-       --check
+       --cache-dir /data/venvs/uv-cache
 ```
 
 The setup job runs on the head node, writes the venv to `/data`, and makes it
