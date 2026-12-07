@@ -1,25 +1,29 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
+import os
+import shutil
 import sys
 from pathlib import Path
 
-from .config import Settings, load_hf_token
+from .client import RayTranscriptionClient
+from .config import OUTPUT_FORMATS, TranscriptionRequest
 from .hotwords import parse_hotwords
 
 logger = logging.getLogger(__name__)
 
-FORMATS = ("json", "txt", "srt", "vtt", "rttm")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 
 def _formats(value: str) -> tuple[str, ...]:
     parts = tuple(part.strip().lower() for part in value.split(",") if part.strip())
-    invalid = [part for part in parts if part not in FORMATS]
+    invalid = [part for part in parts if part not in OUTPUT_FORMATS]
     if invalid:
         raise argparse.ArgumentTypeError(
-            f"Unsupported format(s): {', '.join(invalid)}. Choose from {', '.join(FORMATS)}"
+            f"Unsupported format(s): {', '.join(invalid)}. "
+            f"Choose from {', '.join(OUTPUT_FORMATS)}"
         )
     if not parts:
         raise argparse.ArgumentTypeError("At least one output format is required")
@@ -29,19 +33,27 @@ def _formats(value: str) -> tuple[str, ...]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="transcription-pipeline",
-        description="Speaker-aware transcription with pyannote and Qwen.",
+        description="Submit speaker-aware transcription jobs to a remote Ray cluster.",
     )
-    parser.add_argument("audio", type=Path, help="Input audio file")
+    parser.add_argument("audio", type=str, help="Input audio path on the cluster's shared FS")
     parser.add_argument(
         "-o",
         "--output-dir",
         type=Path,
-        help="Run directory (default: runs/<audio-stem>)",
+        help="Local directory for downloaded outputs (default: runs/<audio-stem>)",
+    )
+    parser.add_argument(
+        "--ray-address",
+        default=os.getenv("TRANSCRIPTION_RAY_ADDRESS", "http://localhost:8265"),
+        help="Ray dashboard address (default: TRANSCRIPTION_RAY_ADDRESS or localhost:8265)",
+    )
+    parser.add_argument(
+        "--remote-root",
+        default=os.getenv("TRANSCRIPTION_REMOTE_ROOT", "/data/transcription"),
+        help="Cluster scratch root (default: /data/transcription)",
     )
     parser.add_argument("--start", type=float, help="Start offset in seconds")
     parser.add_argument("--duration", type=float, help="Clip duration in seconds")
-    parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
-    parser.add_argument("--hf-token", help="Hugging Face token (default: HF_TOKEN or .env)")
     parser.add_argument("--language", help="Force ASR language, e.g. English or en")
     parser.add_argument(
         "--hotwords",
@@ -67,16 +79,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--utterance-gap-s", type=float, default=0.8)
     parser.add_argument("--max-utterance-s", type=float, default=60.0)
     parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--max-new-tokens", type=int, default=512)
+    parser.add_argument("--max-new-tokens", type=int, default=1024)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.65)
+    parser.add_argument("--max-gpu-workers", type=int, default=4)
     parser.add_argument("--no-align", action="store_false", dest="align")
-    parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--force", action="store_true")
     parser.add_argument("--fail-fast", action="store_true")
-    parser.add_argument("--formats", type=_formats, default=FORMATS)
+    parser.add_argument("--formats", type=_formats, default=OUTPUT_FORMATS)
+    parser.add_argument("--no-wait", action="store_true", help="Submit and print the job ID")
+    parser.add_argument("--keep-remote", action="store_true", help="Do not delete /data job files")
+    parser.add_argument("--keep-s3", action="store_true", help="Do not delete S3 artifacts")
+    parser.add_argument(
+        "--keep-failed",
+        action="store_true",
+        help="Keep remote/S3 files when a job fails",
+    )
+    parser.add_argument(
+        "--code-dir",
+        type=Path,
+        help="Local package directory to ship via Ray runtime_env (e.g. src)",
+    )
+    parser.add_argument("--timeout", type=float, help="Job timeout in seconds")
+    parser.add_argument("--force", action="store_true", help="Replace the local output directory")
+    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     parser.add_argument("--log-level", choices=LOG_LEVELS, default="INFO")
     parser.add_argument("--version", action="version", version="transcription-pipeline 0.1.0")
     parser.set_defaults(align=True)
     return parser
+
+
+def _local_output(args: argparse.Namespace) -> Path:
+    if args.output_dir is not None:
+        return args.output_dir.expanduser()
+    return Path("runs") / Path(args.audio).stem
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -87,32 +121,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--start must be >= 0")
     if args.duration is not None and args.duration <= 0:
         parser.error("--duration must be > 0")
-    if args.device not in {"auto", "cpu", "cuda"} and not args.device.startswith("cuda:"):
-        parser.error("--device must be auto, cpu, cuda, or cuda:N")
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    input_path = args.audio.expanduser().resolve()
-    if not input_path.exists():
-        parser.error(f"Input audio not found: {input_path}")
-
-    output_dir = args.output_dir
-    if output_dir is None:
-        output_dir = Path("runs") / input_path.stem
-    output_dir = output_dir.expanduser()
-    hotwords = parse_hotwords(args.hotwords)
-
     try:
-        settings = Settings(
-            input_path=input_path,
-            output_dir=output_dir,
+        request = TranscriptionRequest(
+            input_path=str(Path(args.audio)),
             start=args.start,
             duration=args.duration,
-            device=args.device,
-            hf_token=load_hf_token(args.hf_token),
             diarization_model=args.diarization_model,
             asr_model=args.asr_model,
             aligner_model=args.aligner_model,
@@ -130,29 +149,89 @@ def main(argv: list[str] | None = None) -> int:
             max_utterance_s=args.max_utterance_s,
             batch_size=args.batch_size,
             max_new_tokens=args.max_new_tokens,
-            hotwords=hotwords,
+            gpu_memory_utilization=args.gpu_memory_utilization,
+            max_gpu_workers=args.max_gpu_workers,
+            hotwords=parse_hotwords(args.hotwords),
             align=args.align,
-            resume=args.resume,
-            force=args.force,
             fail_fast=args.fail_fast,
-            log_level=args.log_level,
             formats=args.formats,
+            keep_remote=args.keep_remote,
         )
     except ValueError as error:
         parser.error(str(error))
 
-    from .pipeline import TranscriptionPipeline
+    output_dir = _local_output(args)
+    if output_dir.exists() and any(output_dir.iterdir()):
+        if not args.force:
+            parser.error(
+                f"Local output directory is not empty: {output_dir}. "
+                "Use --force to replace it."
+            )
+        shutil.rmtree(output_dir)
 
     try:
-        TranscriptionPipeline(settings).run()
+        client = RayTranscriptionClient(
+            args.ray_address,
+            remote_root=args.remote_root,
+            code_dir=args.code_dir,
+        )
+        handle = client.submit(request)
+
+        if args.no_wait:
+            payload = {
+                "job_id": handle.job_id,
+                "remote_job_dir": handle.remote_job_dir,
+                "output_dir": str(output_dir),
+            }
+            print(json.dumps(payload) if args.json else handle.job_id)
+            return 0
+
+        from ray.job_submission import JobStatus
+
+        status = handle.wait(timeout=args.timeout)
+        if status != JobStatus.SUCCEEDED:
+            try:
+                logs = handle.logs()
+            except Exception:  # noqa: BLE001
+                logs = "<job logs unavailable>"
+            logger.error("Job %s ended with %s", handle.job_id, status.value)
+            print(logs, file=sys.stderr)
+            if not args.keep_failed:
+                try:
+                    handle.cleanup(
+                        delete_s3=not args.keep_s3,
+                        delete_remote=not args.keep_remote,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception("Cleanup after failure also failed")
+            return 1
+
+        handle.fetch(output_dir)
+        handle.cleanup(
+            delete_s3=not args.keep_s3,
+            delete_remote=not args.keep_remote,
+        )
     except KeyboardInterrupt:
         logger.error("Interrupted")
         return 130
-    except Exception:
+    except Exception as error:
         logger.exception("Transcription failed")
+        if args.json:
+            print(json.dumps({"error": str(error)}))
         return 1
 
-    print(output_dir)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "job_id": handle.job_id,
+                    "output_dir": str(output_dir),
+                    "status": "succeeded",
+                }
+            )
+        )
+    else:
+        print(output_dir)
     return 0
 
 

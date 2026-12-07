@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +12,8 @@ from dotenv import load_dotenv
 from .hotwords import build_hotword_context
 
 SCHEMA_VERSION = 1
+
+OUTPUT_FORMATS = ("json", "txt", "srt", "vtt", "rttm")
 
 LANGUAGE_ALIASES = {
     "ar": "Arabic",
@@ -64,24 +66,21 @@ def normalize_language(language: str | None) -> str | None:
     return value[:1].upper() + value[1:].lower()
 
 
-def resolve_device(device: str) -> str:
-    if device == "auto":
-        import torch
-
-        return "cuda:0" if torch.cuda.is_available() else "cpu"
-    if device == "cuda":
-        return "cuda:0"
-    return device
-
-
 @dataclass(frozen=True, slots=True)
-class Settings:
-    input_path: Path
-    output_dir: Path
+class TranscriptionRequest:
+    """Everything needed to run one transcription job on the cluster.
+
+    The client fills in ``job_id`` and ``job_dir`` when it submits the job.
+    The request is serialized to JSON and passed to the Ray job entrypoint;
+    it must never contain the Hugging Face or S3 secrets.
+    """
+
+    input_path: str
+    job_id: str = ""
+    job_dir: str = ""
+    keep_remote: bool = False
     start: float | None = None
     duration: float | None = None
-    device: str = "auto"
-    hf_token: str | None = None
     diarization_model: str = "pyannote/speaker-diarization-community-1"
     asr_model: str = "Qwen/Qwen3-ASR-1.7B"
     aligner_model: str = "Qwen/Qwen3-ForcedAligner-0.6B"
@@ -98,16 +97,19 @@ class Settings:
     utterance_gap_s: float = 0.8
     max_utterance_s: float = 60.0
     batch_size: int = 8
-    max_new_tokens: int = 512
+    max_new_tokens: int = 1024
+    gpu_memory_utilization: float = 0.65
+    max_gpu_workers: int = 4
     hotwords: tuple[str, ...] = ()
     align: bool = True
-    resume: bool = False
-    force: bool = False
     fail_fast: bool = False
-    log_level: str = "INFO"
-    formats: tuple[str, ...] = ("json", "txt", "srt", "vtt", "rttm")
+    formats: tuple[str, ...] = OUTPUT_FORMATS
 
     def __post_init__(self) -> None:
+        if not self.input_path:
+            raise ValueError("input_path is required")
+        object.__setattr__(self, "input_path", str(self.input_path))
+        object.__setattr__(self, "job_dir", str(self.job_dir))
         if self.start is not None and self.start < 0:
             raise ValueError("start must be >= 0")
         if self.duration is not None and self.duration <= 0:
@@ -142,43 +144,58 @@ class Settings:
             raise ValueError("batch_size must be >= 1")
         if self.max_new_tokens < 1:
             raise ValueError("max_new_tokens must be >= 1")
+        if not 0.0 < self.gpu_memory_utilization <= 1.0:
+            raise ValueError("gpu_memory_utilization must be in (0, 1]")
+        if self.max_gpu_workers < 1:
+            raise ValueError("max_gpu_workers must be >= 1")
+        if not self.formats:
+            raise ValueError("At least one output format is required")
+        invalid_formats = [
+            value for value in self.formats if value not in OUTPUT_FORMATS
+        ]
+        if invalid_formats:
+            raise ValueError(
+                f"Unsupported format(s): {', '.join(invalid_formats)}"
+            )
+
+    @property
+    def run_dir(self) -> Path:
+        return Path(self.job_dir) / "run"
+
+    @property
+    def work_dir(self) -> Path:
+        return Path(self.job_dir) / "work"
 
     def hotword_context(self) -> str:
         return build_hotword_context(self.hotwords)
 
     def public_config(self) -> dict[str, Any]:
-        data = asdict(self)
-        data.pop("hf_token", None)
+        data = self.to_dict()
+        data.pop("job_id", None)
+        data.pop("job_dir", None)
+        data.pop("keep_remote", None)
         data["input_path"] = str(self.input_path)
-        data["output_dir"] = str(self.output_dir)
-        data["formats"] = list(self.formats)
-        data["hotwords"] = list(self.hotwords)
         return data
 
-    def stage_config(self) -> dict[str, Any]:
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "start": self.start,
-            "duration": self.duration,
-            "diarization_model": self.diarization_model,
-            "asr_model": self.asr_model,
-            "aligner_model": self.aligner_model,
-            "language": normalize_language(self.language),
-            "num_speakers": self.num_speakers,
-            "min_speakers": self.min_speakers,
-            "max_speakers": self.max_speakers,
-            "max_chunk_s": self.max_chunk_s,
-            "min_speech_s": self.min_speech_s,
-            "merge_speech_gap_s": self.merge_speech_gap_s,
-            "min_chunk_s": self.min_chunk_s,
-            "pad_s": self.pad_s,
-            "merge_chunk_gap_s": self.merge_chunk_gap_s,
-            "utterance_gap_s": self.utterance_gap_s,
-            "max_utterance_s": self.max_utterance_s,
-            "max_new_tokens": self.max_new_tokens,
-            "align": self.align,
-        }
-
     def fingerprint(self) -> str:
-        payload = json.dumps(self.stage_config(), sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        payload = {
+            key: value
+            for key, value in self.public_config().items()
+            if key != "input_path"
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["hotwords"] = list(self.hotwords)
+        data["formats"] = list(self.formats)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TranscriptionRequest:
+        known = {field.name for field in fields(cls)}
+        values = {key: value for key, value in data.items() if key in known}
+        values["hotwords"] = tuple(values.get("hotwords", ()))
+        values["formats"] = tuple(values.get("formats", OUTPUT_FORMATS))
+        return cls(**values)

@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import logging
+import math
+import shutil
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import ray
+
+from .artifacts import utc_now, write_json, write_jsonl
+from .assembly import assemble
+from .config import SCHEMA_VERSION, TranscriptionRequest, normalize_language
+from .models import Chunk, ChunkResult, SpeakerTurn, Transcript, Word
+from .s3 import S3ArtifactStore
+from .stages.vllm import ASRAlignerActor
+from .tasks import chunk_audio, diarize, prepare_audio
+from .writers import write_rttm, write_srt, write_txt, write_vtt
+
+logger = logging.getLogger(__name__)
+
+
+def _as_result(row: dict) -> ChunkResult:
+    words = tuple(
+        Word.from_dict(word)
+        for word in json.loads(row.get("words_json") or "[]")
+    )
+    return ChunkResult(
+        chunk_id=str(row["chunk_id"]),
+        language=str(row.get("language", "")),
+        text=str(row.get("text", "")),
+        words=words,
+        alignment=str(row.get("alignment", "none")),
+        error=row.get("error") or None,
+    )
+
+
+def _transcribe_chunks(
+    chunks: list[dict],
+    request: TranscriptionRequest,
+) -> list[ChunkResult]:
+    if not chunks:
+        return []
+
+    rows = [
+        {
+            "chunk_id": item["id"],
+            "start": item["start"],
+            "end": item["end"],
+            "speaker": item["speaker"],
+            "audio_path": item["audio_path"],
+        }
+        for item in chunks
+    ]
+
+    num_actors = min(
+        request.max_gpu_workers,
+        max(1, math.ceil(len(rows) / request.batch_size)),
+    )
+    logger.info(
+        "Transcribing %d chunks with %d GPU actor(s), batch_size=%d",
+        len(rows),
+        num_actors,
+        request.batch_size,
+    )
+
+    dataset = ray.data.from_items(rows, override_num_blocks=num_actors)
+    output = dataset.map_batches(
+        ASRAlignerActor,
+        batch_size=request.batch_size,
+        batch_format="pandas",
+        num_gpus=1,
+        compute=ray.data.ActorPoolStrategy(size=num_actors),
+        fn_constructor_kwargs={
+            "asr_model": request.asr_model,
+            "aligner_model": request.aligner_model,
+            "language": normalize_language(request.language),
+            "context": request.hotword_context(),
+            "batch_size": request.batch_size,
+            "max_new_tokens": request.max_new_tokens,
+            "align": request.align,
+            "gpu_memory_utilization": request.gpu_memory_utilization,
+        },
+        udf_modifying_row_count=False,
+    ).take_all()
+
+    by_id = {str(row["chunk_id"]): _as_result(row) for row in output}
+    results: list[ChunkResult] = []
+    for item in chunks:
+        result = by_id.get(
+            str(item["id"]),
+            ChunkResult(
+                chunk_id=str(item["id"]),
+                error="missing ASR result",
+            ),
+        )
+        results.append(result)
+
+    if request.fail_fast:
+        failed = [result for result in results if result.error and not result.text]
+        if failed:
+            raise RuntimeError(
+                f"ASR/alignment failed for {len(failed)} chunk(s); "
+                f"first error: {failed[0].error}"
+            )
+    return results
+
+
+def _write_outputs(
+    run_dir: Path,
+    transcript: Transcript,
+    utterances,
+    diarization: dict,
+    request: TranscriptionRequest,
+) -> None:
+    formats = set(request.formats)
+    if "json" in formats:
+        write_json(run_dir / "transcript.json", transcript.to_dict())
+    if "txt" in formats:
+        write_txt(run_dir / "transcript.txt", utterances)
+    if "srt" in formats:
+        write_srt(run_dir / "transcript.srt", utterances)
+    if "vtt" in formats:
+        write_vtt(run_dir / "transcript.vtt", utterances)
+    if "rttm" in formats:
+        write_rttm(
+            run_dir / "diarization.rttm",
+            uri=Path(request.input_path).stem,
+            turns=tuple(
+                SpeakerTurn.from_dict(turn)
+                for turn in diarization.get("turns", [])
+            ),
+        )
+
+
+def run(request: TranscriptionRequest) -> dict:
+    """Run one transcription job on the cluster and upload its artifacts."""
+    job_dir = Path(request.job_dir)
+    run_dir = request.run_dir
+    work_dir = request.work_dir
+    if not request.job_id:
+        raise ValueError("job_id is required")
+    if not request.job_dir:
+        raise ValueError("job_dir is required")
+    if job_dir.name != request.job_id or job_dir.parent.name != "jobs":
+        raise ValueError(
+            "job_dir must use the <remote-root>/jobs/<job_id> layout"
+        )
+
+    job_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    created_at = utc_now()
+    job_record = {
+        "schema_version": SCHEMA_VERSION,
+        "job_id": request.job_id,
+        "created_at": created_at,
+        "updated_at": created_at,
+        "status": "running",
+        "input_path": request.input_path,
+        "job_dir": request.job_dir,
+        "config": request.public_config(),
+    }
+    write_json(job_dir / "job.json", job_record)
+
+    try:
+        logger.info("Preparing audio: %s", request.input_path)
+        prepared = ray.get(
+            prepare_audio.remote(
+                request.input_path,
+                str(work_dir),
+                request.start,
+                request.duration,
+            )
+        )
+        duration = float(prepared["duration"])
+        canonical_path = str(prepared["canonical_path"])
+
+        logger.info("Running diarization (duration %.1fs)", duration)
+        diarization = ray.get(
+            diarize.remote(
+                canonical_path,
+                duration,
+                str(run_dir),
+                model_id=request.diarization_model,
+                num_speakers=request.num_speakers,
+                min_speakers=request.min_speakers,
+                max_speakers=request.max_speakers,
+                min_speech_s=request.min_speech_s,
+                merge_speech_gap_s=request.merge_speech_gap_s,
+            )
+        )
+        logger.info(
+            "Diarization found %d speakers, coverage %.1f%%",
+            len(diarization.get("speakers", [])),
+            float(diarization.get("coverage", 0.0)) * 100,
+        )
+
+        logger.info("Building chunks")
+        chunk_rows = ray.get(
+            chunk_audio.remote(
+                canonical_path,
+                duration,
+                diarization,
+                str(run_dir),
+                str(work_dir),
+                max_chunk_s=request.max_chunk_s,
+                min_chunk_s=request.min_chunk_s,
+                pad_s=request.pad_s,
+                merge_chunk_gap_s=request.merge_chunk_gap_s,
+            )
+        )
+        logger.info("Built %d chunks", len(chunk_rows))
+
+        results = _transcribe_chunks(chunk_rows, request)
+
+        chunks = [Chunk.from_dict(row) for row in chunk_rows]
+        write_jsonl(
+            run_dir / "asr.jsonl",
+            [
+                replace(
+                    result,
+                    words=(),
+                    alignment="segment" if result.text else "none",
+                ).to_dict()
+                for result in results
+            ],
+        )
+        write_jsonl(
+            run_dir / "alignment.jsonl",
+            [result.to_dict() for result in results],
+        )
+
+        utterances = assemble(
+            chunks,
+            results,
+            utterance_gap_s=request.utterance_gap_s,
+            max_utterance_s=request.max_utterance_s,
+        )
+        transcript = Transcript(
+            schema_version=SCHEMA_VERSION,
+            source={
+                "path": request.input_path,
+                "sha256": prepared["sha256"],
+                "duration": round(duration, 3),
+                "clip_start": request.start,
+                "clip_duration": request.duration,
+            },
+            config=request.public_config(),
+            speakers=tuple(str(item) for item in diarization.get("speakers", [])),
+            utterances=tuple(utterances),
+        )
+        _write_outputs(run_dir, transcript, utterances, diarization, request)
+
+        manifest = {
+            "schema_version": SCHEMA_VERSION,
+            "job_id": request.job_id,
+            "created_at": created_at,
+            "updated_at": utc_now(),
+            "status": "succeeded",
+            "source": transcript.source,
+            "config": transcript.config,
+            "speakers": list(transcript.speakers),
+            "utterance_count": len(utterances),
+            "chunk_count": len(chunks),
+        }
+        write_json(run_dir / "manifest.json", manifest)
+
+        logger.info("Uploading %d artifacts to S3", len(list(run_dir.rglob("*"))))
+        store = S3ArtifactStore.from_env()
+        upload = store.upload_run(request.job_id, run_dir)
+
+        job_record.update(
+            {
+                "updated_at": utc_now(),
+                "status": "succeeded",
+                "artifacts": len(upload.get("artifacts", [])),
+            }
+        )
+        write_json(job_dir / "job.json", job_record)
+
+        if not request.keep_remote:
+            logger.info("Removing cluster job directory %s", job_dir)
+            shutil.rmtree(job_dir, ignore_errors=True)
+        return upload
+    except Exception as error:
+        job_record.update(
+            {
+                "updated_at": utc_now(),
+                "status": "failed",
+                "error": f"{type(error).__name__}: {error}"[:2000],
+            }
+        )
+        write_json(job_dir / "job.json", job_record)
+        raise
+
+
+def cleanup(job_dir: str, remote_root: str) -> None:
+    target = Path(job_dir).resolve()
+    root = Path(remote_root).resolve()
+    if (
+        target == root
+        or target.parent.name != "jobs"
+        or not target.is_relative_to(root)
+    ):
+        raise ValueError(
+            f"Refusing to delete {target}; expected <root>/jobs/<job_id> inside {root}"
+        )
+    shutil.rmtree(target, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="transcription-pipeline-job")
+    parser.add_argument("--request-b64")
+    parser.add_argument("--cleanup-dir")
+    parser.add_argument("--remote-root", default="/data/transcription")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    if args.cleanup_dir:
+        cleanup(args.cleanup_dir, args.remote_root)
+        return 0
+
+    if not args.request_b64:
+        parser.error("--request-b64 is required unless --cleanup-dir is used")
+
+    request = TranscriptionRequest.from_dict(
+        json.loads(base64.b64decode(args.request_b64).decode("utf-8"))
+    )
+
+    if not ray.is_initialized():
+        ray.init(ignore_reinit_error=True)
+    try:
+        run(request)
+    except Exception:
+        logger.exception("Transcription job failed")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
