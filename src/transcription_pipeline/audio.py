@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -10,42 +9,107 @@ import soundfile as sf
 SAMPLE_RATE = 16000
 
 
+def _trim(
+    audio: np.ndarray,
+    sample_rate: int,
+    start: float | None,
+    duration: float | None,
+) -> np.ndarray:
+    start_frame = max(0, int(round((start or 0.0) * sample_rate)))
+    if duration is None:
+        return audio[start_frame:]
+    end_frame = start_frame + max(0, int(round(duration * sample_rate)))
+    return audio[start_frame:end_frame]
+
+
+def _resample(audio: np.ndarray, sample_rate: int) -> np.ndarray:
+    if sample_rate == SAMPLE_RATE or audio.size == 0:
+        return audio.astype(np.float32, copy=False)
+    import librosa
+
+    return librosa.resample(
+        audio.astype(np.float32, copy=False),
+        orig_sr=sample_rate,
+        target_sr=SAMPLE_RATE,
+    )
+
+
+def _decode_with_soundfile(
+    source: Path,
+    start: float | None,
+    duration: float | None,
+) -> np.ndarray:
+    info = sf.info(str(source))
+    start_frame = max(0, int(round((start or 0.0) * info.samplerate)))
+    frames = -1 if duration is None else max(0, int(round(duration * info.samplerate)))
+    data, sample_rate = sf.read(
+        str(source),
+        start=start_frame,
+        frames=frames,
+        dtype="float32",
+        always_2d=True,
+    )
+    if data.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    mono = data.mean(axis=1, dtype=np.float32)
+    return _resample(mono, sample_rate)
+
+
+def _decode_with_av(
+    source: Path,
+    start: float | None,
+    duration: float | None,
+) -> np.ndarray:
+    import av
+
+    container = av.open(str(source))
+    try:
+        stream = container.streams.audio[0]
+        sample_rate = int(stream.rate or stream.codec_context.sample_rate or SAMPLE_RATE)
+        chunks: list[np.ndarray] = []
+        for frame in container.decode(stream):
+            data = frame.to_ndarray()
+            if data.ndim == 1:
+                mono = data
+            elif getattr(frame.format, "is_planar", False):
+                mono = data.mean(axis=0)
+            else:
+                mono = data.mean(axis=1)
+            chunks.append(np.asarray(mono, dtype=np.float32).reshape(-1))
+    finally:
+        container.close()
+
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    audio = _trim(np.concatenate(chunks), sample_rate, start, duration)
+    return _resample(audio, sample_rate)
+
+
 def canonicalize(
     source: Path,
     target: Path,
     start: float | None = None,
     duration: float | None = None,
 ) -> Path:
+    """Decode any supported input to 16 kHz mono PCM16 WAV.
+
+    librosa/soundfile handles WAV, FLAC, OGG, and MP3 without a system ffmpeg
+    binary. PyAV is the fallback for AAC/M4A/MP4 and other containers because
+    its wheels bundle the required FFmpeg libraries.
+    """
     target.parent.mkdir(parents=True, exist_ok=True)
-    command = [
-        "ffmpeg",
-        "-nostdin",
-        "-y",
-        "-v",
-        "error",
-        "-i",
-        str(source),
-    ]
-    if start is not None:
-        command.extend(["-ss", f"{max(0.0, start):.3f}"])
-    if duration is not None:
-        command.extend(["-t", f"{max(0.0, duration):.3f}"])
-    command.extend(
-        [
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            str(SAMPLE_RATE),
-            "-c:a",
-            "pcm_s16le",
-            str(target),
-        ]
-    )
-    completed = subprocess.run(command, check=False, capture_output=True, text=True)
-    if completed.returncode != 0:
-        message = completed.stderr.strip() or "ffmpeg failed"
-        raise RuntimeError(f"Could not decode {source}: {message}")
+    try:
+        audio = _decode_with_soundfile(source, start, duration)
+    except Exception as soundfile_error:  # noqa: BLE001
+        try:
+            audio = _decode_with_av(source, start, duration)
+        except Exception as av_error:  # noqa: BLE001
+            raise RuntimeError(
+                f"Could not decode {source}: "
+                f"soundfile={soundfile_error}; pyav={av_error}"
+            ) from av_error
+
+    sf.write(str(target), audio, SAMPLE_RATE, subtype="PCM_16")
     return target
 
 
@@ -53,24 +117,21 @@ def probe_duration(path: Path) -> float:
     try:
         return float(sf.info(str(path)).duration)
     except Exception:  # noqa: BLE001
-        completed = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                str(path),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if completed.returncode != 0:
-            raise RuntimeError(f"Could not determine duration for {path}")
-        return float(completed.stdout.strip())
+        import av
+
+        container = av.open(str(path))
+        try:
+            stream = container.streams.audio[0]
+            if stream.duration is not None and stream.time_base is not None:
+                return float(stream.duration * stream.time_base)
+            if container.duration is not None:
+                return float(container.duration) / 1_000_000
+            frame_count = sum(frame.samples for frame in container.decode(stream))
+            if stream.rate:
+                return frame_count / float(stream.rate)
+        finally:
+            container.close()
+    raise RuntimeError(f"Could not determine duration for {path}")
 
 
 def source_sha256(path: Path) -> str:

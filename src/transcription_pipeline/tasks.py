@@ -11,14 +11,54 @@ from .chunking import build_chunks
 from .models import DiarizationResult
 
 
+def resolve_input_source(
+    input_path: str,
+    work_dir: str,
+    *,
+    input_s3_key: str | None,
+    input_name: str | None,
+    expected_sha256: str | None,
+) -> Path:
+    """Return a locally readable input path.
+
+    Local client files are staged under the job's S3 prefix and downloaded
+    here. Cluster-side paths are returned unchanged.
+    """
+    source = Path(input_path)
+    if input_s3_key:
+        from .s3 import S3ArtifactStore
+
+        name = Path(input_name or source.name or "input").name
+        target = Path(work_dir) / "input" / name
+        source = S3ArtifactStore.from_env().download_key(input_s3_key, target)
+    if expected_sha256:
+        actual = source_sha256(source)
+        if actual != expected_sha256:
+            raise RuntimeError(
+                f"Staged input checksum mismatch for {source}: "
+                f"expected {expected_sha256}, got {actual}"
+            )
+    return source
+
+
 @ray.remote(num_cpus=1)
 def prepare_audio(
     input_path: str,
     work_dir: str,
     start: float | None,
     duration: float | None,
+    *,
+    input_s3_key: str | None = None,
+    input_name: str | None = None,
+    expected_sha256: str | None = None,
 ) -> dict:
-    source = Path(input_path)
+    source = resolve_input_source(
+        input_path,
+        work_dir,
+        input_s3_key=input_s3_key,
+        input_name=input_name,
+        expected_sha256=expected_sha256,
+    )
     canonical = Path(work_dir) / "audio" / "16k_mono.wav"
     canonicalize(source, canonical, start=start, duration=duration)
     duration_s = probe_duration(canonical)
@@ -26,6 +66,7 @@ def prepare_audio(
         "canonical_path": str(canonical),
         "duration": duration_s,
         "sha256": source_sha256(source),
+        "staged_path": str(source),
     }
 
 

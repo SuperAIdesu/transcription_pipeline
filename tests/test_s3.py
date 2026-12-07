@@ -78,6 +78,21 @@ def test_upload_download_and_delete_job(tmp_path: Path) -> None:
     assert not any(key.startswith("transcription/jobs/job-1/") for key in fake.objects)
 
 
+def test_upload_and_download_input(tmp_path: Path) -> None:
+    store, fake = _store()
+    source = tmp_path / "meeting.mp3"
+    source.write_bytes(b"local-audio")
+
+    uploaded = store.upload_input("job-input", source)
+    assert uploaded["filename"] == "meeting.mp3"
+    assert uploaded["key"] == "transcription/jobs/job-input/input/meeting.mp3"
+    assert uploaded["sha256"]
+
+    destination = tmp_path / "staged" / "meeting.mp3"
+    store.download_key(uploaded["key"], destination)
+    assert destination.read_bytes() == b"local-audio"
+
+
 def test_download_verifies_checksum(tmp_path: Path) -> None:
     store, fake = _store()
     run_dir = tmp_path / "run"

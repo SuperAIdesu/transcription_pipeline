@@ -5,7 +5,8 @@ Qwen forced alignment, running as a single-file job on a remote Ray cluster.
 
 The pipeline:
 
-1. Canonicalizes the input to 16 kHz mono WAV on a CPU worker.
+1. Canonicalizes the input to 16 kHz mono WAV on a CPU worker using
+   librosa/soundfile, with PyAV as the fallback for AAC/M4A/MP4.
 2. Runs pyannote `speaker-diarization-community-1` on one GPU worker.
 3. Derives speech regions and cuts speaker-aware chunks on a CPU worker.
 4. Runs `Qwen/Qwen3-ASR-1.7B` + `Qwen/Qwen3-ForcedAligner-0.6B` together
@@ -44,31 +45,76 @@ running the Python client; artifacts come back through S3.
 - Ray 2.56.1
 - A shared `/data` mount visible from the head and all workers
 - 4 GPU workers (1 GPU each) and 8 CPU workers; autoscaling is supported
-- `ffmpeg` and `libsndfile`
-- Python 3.12–3.14 with the project installed, or `--code-dir src` to ship the source
-- A vLLM build with Qwen3-ASR support on GPU workers (`qwen-asr[vllm]` or the
-  vLLM nightly named in the Qwen3-ASR model card)
+- Python 3.12 on workers (matching `rayproject/ray:2.56.1-py312-gpu`)
+- Project dependencies available to workers without changing the image
+- `libsndfile`; the `soundfile` wheel bundles it
 - `HF_TOKEN` in the local client environment (the client forwards it through
   Ray `runtime_env`)
 - A pre-populated Hugging Face cache, for example `HF_HOME=/data/hf_cache`
 - An S3 or MinIO bucket for artifacts
 
-Install the project and a Qwen3-ASR-compatible vLLM on GPU workers:
+No system `ffmpeg` binary is needed. Audio decoding uses librosa/soundfile,
+with PyAV as the fallback for AAC/M4A/MP4; both ship their native libraries in
+wheels. PyAV is also used as the duration fallback for non-libsndfile formats.
+
+### Shared worker environment on `/data`
+
+The workers are immutable KubeRay pods created from
+`rayproject/ray:2.56.1-py312-gpu`, so dependencies cannot be installed into a
+running pod. The project uses one shared virtualenv on `/data`:
 
 ```bash
-pip install -e .
-pip install -U "qwen-asr[vllm]"
-# or use the vLLM nightly version documented by the Qwen3-ASR model card
+ray job submit --address http://localhost:8265 \
+  --working-dir src \
+  -- python -m transcription_pipeline.setup_env \
+       --dest /data/venvs/transcription-2.56.1 \
+       --cache-dir /data/venvs/uv-cache \
+       --check
 ```
 
-Use the Python version supported by that vLLM build. Do not use `ray[llm]`:
-it pins its own vLLM version and conflicts with the Qwen backend. The project
-deliberately depends on `ray[data]` only.
+The setup job runs on the head node, writes the venv to `/data`, and makes it
+readable by all workers. It creates the venv with `--system-site-packages` so
+the base image's Ray/Python remain available, then installs the GPU stack:
+Qwen ASR/vLLM, pyannote, boto3, librosa, soundfile, and PyAV.
+
+The UV cache is placed next to the venv on `/data` by default, so UV can
+hardlink packages into the venv instead of copying the whole environment from
+the local filesystem. Use `--force` to rebuild a partial environment. If the
+NFS mount does not support hardlinks, add `--link-mode copy` (slower, but avoids
+repeated hardlink failures).
+
+Use the venv Python for both the driver and Ray workers:
+
+```python
+client = RayTranscriptionClient(
+    "http://localhost:8265",
+    venv_python="/data/venvs/transcription-2.56.1/bin/python",
+)
+```
+
+or:
+
+```bash
+transcription-pipeline /data/inputs/meeting.mp3 \
+  --venv-python /data/venvs/transcription-2.56.1/bin/python
+```
+
+The client sets both the job entrypoint interpreter and
+`runtime_env.py_executable`. The venv path should be versioned and treated as
+immutable while jobs are running. `/data` must allow execute/read access; a
+`noexec` mount will not work.
+
+`runtime_env.pip` remains possible for small development environments, but it
+installs into `/tmp/ray/...` on each node, is lost when autoscaled pods are
+replaced, and would repeat multi-GB torch/vLLM installs.
+
+Do not use `ray[llm]`: it pins its own vLLM version and conflicts with the Qwen
+backend. The project deliberately depends on `ray[data]` only.
 
 The local client only needs the base dependencies (`ray`, `boto3`, and the
 project package); it does not need vLLM or torch. When the client runs from a
 source checkout it automatically ships `src/` through Ray's `runtime_env`;
-use `code_dir=` / `--code-dir` to override this.
+the shared venv supplies the heavy dependencies.
 
 ## Configuration
 
@@ -97,6 +143,7 @@ Optional Ray/shared-FS settings:
 ```text
 TRANSCRIPTION_RAY_ADDRESS=http://localhost:8265
 TRANSCRIPTION_REMOTE_ROOT=/data/transcription
+TRANSCRIPTION_VENV_PYTHON=/data/venvs/transcription-2.56.1/bin/python
 ```
 
 `HF_TOKEN` is read from the local environment or `.env` by the client and sent
@@ -122,9 +169,14 @@ client = RayTranscriptionClient(
 ## CLI
 
 ```bash
-transcription-pipeline /data/inputs/meeting.mp3 \
+# Local file: uploaded to S3, then downloaded into the job's /data scratch
+transcription-pipeline ./meeting.mp3 \
   -o runs/meeting \
   --ray-address http://localhost:8265
+
+# Or use a file already on the cluster's shared filesystem
+transcription-pipeline /data/inputs/meeting.mp3 \
+  -o runs/meeting
 ```
 
 Useful options:
@@ -144,12 +196,22 @@ Useful options:
 --keep-s3                 # leave artifacts in S3 after download
 --keep-failed             # keep remote data when the job fails
 --code-dir src            # upload source via Ray runtime_env
+--venv-python /data/venvs/transcription-2.56.1/bin/python
 --timeout 3600
 --force                   # replace the local output directory
 ```
 
-The input path is interpreted on the cluster. It must exist under a path the
-cluster can read, normally `/data/...`.
+`input_path` may be either:
+
+- A path that exists on the client machine. The client uploads it to the job's
+  S3 prefix and the cluster job downloads it into
+  `/data/transcription/jobs/<job_id>/work/input/`. The staged object is removed
+  with the rest of the job prefix on cleanup.
+- A path that does not exist locally, interpreted as a cluster-side path on the
+  shared filesystem, normally `/data/...`.
+
+The client does not check remote paths. A typo in a remote path becomes a job
+failure on the worker.
 
 ## Python API
 
@@ -168,7 +230,9 @@ client = RayTranscriptionClient(
 
 handle = client.submit(
     TranscriptionRequest(
-        input_path="/data/inputs/meeting.mp3",
+        # Local path: staged through S3 automatically.
+        # A /data/... path is read directly by the cluster.
+        input_path="./meeting.mp3",
         language="English",
         hotwords=("Nvidia", "Blackwell"),
     )
@@ -186,7 +250,7 @@ Convenience blocking call:
 
 ```python
 client.run(
-    TranscriptionRequest(input_path="/data/inputs/meeting.mp3"),
+    TranscriptionRequest(input_path="./meeting.mp3"),
     local_dir="runs/meeting",
     cleanup=True,
     delete_s3=True,
@@ -203,6 +267,7 @@ Each job uses a unique cluster scratch directory:
 ```text
 /data/transcription/jobs/<job_id>/
   job.json
+  work/input/<original-name>       # only for locally uploaded inputs
   work/audio/16k_mono.wav
   work/chunks/*.wav
   run/manifest.json
@@ -214,10 +279,12 @@ Each job uses a unique cluster scratch directory:
   run/transcript.json / transcript.txt / transcript.srt / transcript.vtt
 ```
 
-Only `run/` is uploaded to S3, under:
+The run artifacts are uploaded to S3 under the same job prefix, and a locally
+submitted input is staged under `input/`:
 
 ```text
 <TRANSCRIPTION_S3_PREFIX>/jobs/<job_id>/
+  input/<original-name>             # only for locally uploaded inputs
   _artifacts.json
   manifest.json
   diarization.json
@@ -229,10 +296,12 @@ Only `run/` is uploaded to S3, under:
 The successful job deletes its `/data/transcription/jobs/<job_id>` directory
 after the upload. The client then downloads the artifacts it needs, verifies
 each file against the SHA256 in `_artifacts.json`, and deletes the S3 objects
-unless `--keep-s3` / `delete_s3=False` is used.
+unless `--keep-s3` / `delete_s3=False` is used. Deleting the S3 job prefix also
+removes the staged local input.
 
-The WAV working files are not uploaded to S3; only the `run/` artifacts are
-transferred. Use `--keep-remote` if you need the raw WAVs on the cluster.
+The canonical WAV and chunk WAVs are not uploaded to S3. The only other S3
+object is the original staged input, for locally submitted files. Use
+`--keep-remote` if you need the raw WAVs on the cluster.
 
 If a job fails, the cluster scratch directory is kept for debugging by default.
 The CLI cleans it unless `--keep-failed` is passed; the Python API exposes the
@@ -251,8 +320,9 @@ Ray job because `/data` is not mounted on the client.
 - No resume or partial-job restart.
 - Diarization is a whole-file GPU task and remains the serial part of a run.
 - The ASR and alignment models run in one vLLM engine per GPU actor.
-- The worker image must provide `HF_TOKEN` and a warm model cache; otherwise each
-  autoscaled GPU worker pays the model download/load cost.
+- The worker environment must provide a warm model cache; otherwise each
+  autoscaled GPU worker pays the model download/load cost. `HF_TOKEN` is
+  forwarded by the client.
 - Ray Data actor pools request one GPU per actor. If the cluster has fewer GPUs,
   the job waits for autoscaling.
 

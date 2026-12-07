@@ -8,15 +8,19 @@ authors = [
 ]
 requires-python = ">=3.12,<3.15"
 dependencies = [
+    "av>=14",
     "boto3>=1.44.19",
+    "librosa>=1.0.1",
     "pyannote-audio>=4.2.0",
     "python-dotenv",
     "qwen-asr>=0.0.6",
     "ray[data]==2.56.1",
+    "soundfile>=0.14.0",
 ]
 
 [project.scripts]
 transcription-pipeline = "transcription_pipeline:main"
+transcription-pipeline-setup-env = "transcription_pipeline.setup_env:main"
 
 [build-system]
 requires = ["uv_build>=0.12.18,<0.13.0"]

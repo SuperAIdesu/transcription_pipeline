@@ -1,0 +1,23 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from transcription_pipeline.setup_env import build_environment
+
+
+def test_setup_env_refuses_existing_directory_without_force(tmp_path: Path) -> None:
+    destination = tmp_path / "venv"
+    destination.mkdir()
+
+    with pytest.raises(RuntimeError):
+        build_environment(
+            destination,
+            python="python",
+            force=False,
+            wheelhouse=None,
+            check=False,
+            cache_dir=None,
+            link_mode="hardlink",
+        )

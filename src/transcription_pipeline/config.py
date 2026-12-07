@@ -79,6 +79,10 @@ class TranscriptionRequest:
     job_id: str = ""
     job_dir: str = ""
     keep_remote: bool = False
+    input_s3_key: str | None = None
+    input_name: str | None = None
+    input_sha256: str | None = None
+    input_size: int | None = None
     start: float | None = None
     duration: float | None = None
     diarization_model: str = "pyannote/speaker-diarization-community-1"

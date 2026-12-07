@@ -35,7 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
         prog="transcription-pipeline",
         description="Submit speaker-aware transcription jobs to a remote Ray cluster.",
     )
-    parser.add_argument("audio", type=str, help="Input audio path on the cluster's shared FS")
+    parser.add_argument(
+        "audio",
+        type=str,
+        help="Local audio file or cluster-side path under the shared FS",
+    )
     parser.add_argument(
         "-o",
         "--output-dir",
@@ -98,6 +102,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Local package directory to ship via Ray runtime_env (e.g. src)",
     )
+    parser.add_argument(
+        "--venv-python",
+        default=os.getenv("TRANSCRIPTION_VENV_PYTHON"),
+        help="Shared /data venv Python used by the driver and Ray workers",
+    )
     parser.add_argument("--timeout", type=float, help="Job timeout in seconds")
     parser.add_argument("--force", action="store_true", help="Replace the local output directory")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
@@ -129,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         request = TranscriptionRequest(
-            input_path=str(Path(args.audio)),
+            input_path=str(Path(args.audio).expanduser()),
             start=args.start,
             duration=args.duration,
             diarization_model=args.diarization_model,
@@ -174,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
             args.ray_address,
             remote_root=args.remote_root,
             code_dir=args.code_dir,
+            venv_python=args.venv_python,
         )
         handle = client.submit(request)
 

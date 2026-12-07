@@ -117,6 +117,36 @@ class S3ArtifactStore:
     def key_for(self, job_id: str, relative_path: str) -> str:
         return f"{self.job_prefix(job_id)}/{relative_path.lstrip('/')}"
 
+    def upload_input(self, job_id: str, path: Path) -> dict[str, Any]:
+        path = path.expanduser().resolve()
+        filename = path.name or "input"
+        key = self.key_for(job_id, f"input/{filename}")
+        sha256, size = _sha256(path)
+        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        self.client.upload_file(
+            str(path),
+            self.config.bucket,
+            key,
+            ExtraArgs={"ContentType": content_type},
+        )
+        return {
+            "key": key,
+            "filename": filename,
+            "sha256": sha256,
+            "size": size,
+            "content_type": content_type,
+        }
+
+    def download_key(self, key: str, destination: Path) -> Path:
+        destination = destination.expanduser()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        self.client.download_file(
+            self.config.bucket,
+            key,
+            str(destination),
+        )
+        return destination
+
     def upload_run(self, job_id: str, run_dir: Path) -> dict[str, Any]:
         run_dir = run_dir.resolve()
         artifacts: list[dict[str, Any]] = []

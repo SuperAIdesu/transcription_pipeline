@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from transcription_pipeline.client import RayTranscriptionClient
 from transcription_pipeline.config import TranscriptionRequest
 
@@ -11,6 +13,20 @@ class FakeJobClient:
     def submit_job(self, **kwargs):
         self.calls.append(kwargs)
         return kwargs["submission_id"]
+
+
+class FakeStore:
+    def __init__(self) -> None:
+        self.uploaded: tuple[str, Path] | None = None
+
+    def upload_input(self, job_id: str, path: Path) -> dict:
+        self.uploaded = (job_id, path)
+        return {
+            "key": f"transcription/jobs/{job_id}/input/{path.name}",
+            "filename": path.name,
+            "sha256": "abc123",
+            "size": path.stat().st_size,
+        }
 
 
 def test_submit_uses_generated_job_directory_and_serialized_request() -> None:
@@ -37,6 +53,69 @@ def test_submit_uses_generated_job_directory_and_serialized_request() -> None:
     assert call["metadata"]["input_path"] == "/data/meeting.mp3"
     assert call["runtime_env"]["env_vars"]["HF_TOKEN"] == "hf_secret"
     assert "hf_secret" not in call["entrypoint"]
+
+
+def test_local_input_is_staged_through_s3(tmp_path: Path) -> None:
+    source = tmp_path / "meeting.mp3"
+    source.write_bytes(b"audio")
+    store = FakeStore()
+    client = RayTranscriptionClient(
+        "http://localhost:8265",
+        s3=store,
+        hf_token="hf_secret",
+        code_dir=None,
+    )
+    fake = FakeJobClient()
+    client._job_client = fake
+
+    handle = client.submit(TranscriptionRequest(input_path=str(source)))
+
+    assert store.uploaded is not None
+    assert store.uploaded[0] == handle.job_id
+    assert handle.request.input_path == str(source.resolve())
+    assert handle.request.input_s3_key.endswith("/input/meeting.mp3")
+    assert handle.request.input_name == "meeting.mp3"
+    assert handle.request.input_sha256 == "abc123"
+
+
+def test_remote_input_is_not_staged(tmp_path: Path) -> None:
+    client = RayTranscriptionClient(
+        "http://localhost:8265",
+        s3=object(),
+        hf_token="hf_secret",
+        code_dir=None,
+    )
+    fake = FakeJobClient()
+    client._job_client = fake
+
+    handle = client.submit(
+        TranscriptionRequest(input_path="/data/inputs/meeting.mp3")
+    )
+
+    assert handle.request.input_s3_key is None
+    assert handle.request.input_path == "/data/inputs/meeting.mp3"
+
+
+def test_venv_python_is_used_for_driver_and_workers() -> None:
+    client = RayTranscriptionClient(
+        "http://localhost:8265",
+        s3=object(),
+        hf_token="hf_secret",
+        code_dir=None,
+        venv_python="/data/venvs/transcription/bin/python",
+    )
+    fake = FakeJobClient()
+    client._job_client = fake
+
+    client.submit(TranscriptionRequest(input_path="/data/meeting.mp3"))
+
+    call = fake.calls[0]
+    assert call["entrypoint"].startswith(
+        "/data/venvs/transcription/bin/python -m transcription_pipeline.job"
+    )
+    assert call["runtime_env"]["py_executable"] == (
+        "/data/venvs/transcription/bin/python"
+    )
 
 
 def test_per_job_runtime_env_keeps_hf_token() -> None:

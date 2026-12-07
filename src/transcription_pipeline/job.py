@@ -176,6 +176,9 @@ def run(request: TranscriptionRequest) -> dict:
                 str(work_dir),
                 request.start,
                 request.duration,
+                input_s3_key=request.input_s3_key,
+                input_name=request.input_name,
+                expected_sha256=request.input_sha256,
             )
         )
         duration = float(prepared["duration"])
@@ -242,15 +245,19 @@ def run(request: TranscriptionRequest) -> dict:
             utterance_gap_s=request.utterance_gap_s,
             max_utterance_s=request.max_utterance_s,
         )
+        source = {
+            "path": request.input_path,
+            "sha256": prepared["sha256"],
+            "duration": round(duration, 3),
+            "clip_start": request.start,
+            "clip_duration": request.duration,
+        }
+        if request.input_s3_key:
+            source["staged_s3_key"] = request.input_s3_key
+            source["staged_name"] = request.input_name
         transcript = Transcript(
             schema_version=SCHEMA_VERSION,
-            source={
-                "path": request.input_path,
-                "sha256": prepared["sha256"],
-                "duration": round(duration, 3),
-                "clip_start": request.start,
-                "clip_duration": request.duration,
-            },
+            source=source,
             config=request.public_config(),
             speakers=tuple(str(item) for item in diarization.get("speakers", [])),
             utterances=tuple(utterances),

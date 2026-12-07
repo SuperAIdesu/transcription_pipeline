@@ -145,6 +145,7 @@ class RayTranscriptionClient:
         s3: S3ArtifactStore | None = None,
         runtime_env: dict[str, Any] | None = None,
         python_executable: str = "python",
+        venv_python: str | Path | None = None,
         code_dir: str | Path | None = None,
         hf_token: str | None = None,
         cleanup_timeout: float = 120.0,
@@ -153,7 +154,12 @@ class RayTranscriptionClient:
         self.remote_root = remote_root.rstrip("/")
         self.s3 = s3 or S3ArtifactStore.from_env()
         self.runtime_env = runtime_env or {}
-        self.python_executable = python_executable
+        self.python_executable = (
+            str(venv_python) if venv_python is not None else python_executable
+        )
+        self.worker_python = (
+            str(venv_python) if venv_python is not None else None
+        )
         self.hf_token = hf_token if hf_token is not None else load_hf_token()
         if not self.hf_token:
             logger.warning(
@@ -176,6 +182,12 @@ class RayTranscriptionClient:
         env = dict(self.runtime_env)
         if self.code_dir is not None:
             env.setdefault("working_dir", str(self.code_dir.resolve()))
+        if self.worker_python:
+            env.setdefault("py_executable", self.worker_python)
+            env_vars = dict(env.get("env_vars", {}))
+            env_vars.setdefault("PYTHONPYCACHEPREFIX", "/tmp/pycache")
+            env_vars.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+            env["env_vars"] = env_vars
         if include_hf_token and self.hf_token:
             env_vars = dict(env.get("env_vars", {}))
             env_vars.setdefault("HF_TOKEN", self.hf_token)
@@ -213,6 +225,24 @@ class RayTranscriptionClient:
         job_id = uuid.uuid4().hex
         job_dir = f"{self.remote_root}/jobs/{job_id}"
         submitted = replace(request, job_id=job_id, job_dir=job_dir)
+
+        # A path that exists on this machine is a local upload. Otherwise it is
+        # assumed to be a cluster-side path visible under the shared filesystem.
+        local_input = Path(submitted.input_path).expanduser()
+        if local_input.exists():
+            if not local_input.is_file():
+                raise ValueError(f"Input path is not a file: {local_input}")
+            logger.info("Staging local input %s to S3", local_input)
+            uploaded = self.s3.upload_input(job_id, local_input)
+            submitted = replace(
+                submitted,
+                input_path=str(local_input.resolve()),
+                input_s3_key=uploaded["key"],
+                input_name=uploaded["filename"],
+                input_sha256=uploaded["sha256"],
+                input_size=uploaded["size"],
+            )
+
         payload = base64.b64encode(
             json.dumps(submitted.to_dict(), ensure_ascii=False).encode("utf-8")
         ).decode("ascii")
@@ -220,16 +250,24 @@ class RayTranscriptionClient:
             f"{shlex.quote(self.python_executable)} "
             f"-m transcription_pipeline.job --request-b64 {payload}"
         )
-        self.job_client.submit_job(
-            entrypoint=entrypoint,
-            submission_id=job_id,
-            runtime_env=self._runtime_env(runtime_env),
-            metadata={
-                "job_id": job_id,
-                "input_path": submitted.input_path,
-                "job_dir": job_dir,
-            },
-        )
+        try:
+            self.job_client.submit_job(
+                entrypoint=entrypoint,
+                submission_id=job_id,
+                runtime_env=self._runtime_env(runtime_env),
+                metadata={
+                    "job_id": job_id,
+                    "input_path": submitted.input_path,
+                    "job_dir": job_dir,
+                },
+            )
+        except Exception:
+            if submitted.input_s3_key:
+                try:
+                    self.s3.delete_job(job_id)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Could not clean up staged input after submit failure")
+            raise
         return JobHandle(self, submitted)
 
     def cleanup_remote(

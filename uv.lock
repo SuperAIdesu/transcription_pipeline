@@ -3682,11 +3682,14 @@ name = "transcription-pipeline"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "av" },
     { name = "boto3" },
+    { name = "librosa" },
     { name = "pyannote-audio" },
     { name = "python-dotenv" },
     { name = "qwen-asr" },
     { name = "ray", extra = ["data"] },
+    { name = "soundfile" },
 ]
 
 [package.dev-dependencies]
@@ -3696,11 +3699,14 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "av", specifier = ">=14" },
     { name = "boto3", specifier = ">=1.44.19" },
+    { name = "librosa", specifier = ">=1.0.1" },
     { name = "pyannote-audio", specifier = ">=4.2.0" },
     { name = "python-dotenv" },
     { name = "qwen-asr", specifier = ">=0.0.6" },
     { name = "ray", extras = ["data"], specifier = "==2.56.1" },
+    { name = "soundfile", specifier = ">=0.14.0" },
 ]
 
 [package.metadata.requires-dev]
