@@ -79,9 +79,11 @@ Qwen ASR/vLLM, pyannote, boto3, librosa, soundfile, and PyAV.
 
 The UV cache is placed next to the venv on `/data` by default, so UV can
 hardlink packages into the venv instead of copying the whole environment from
-the local filesystem. Use `--force` to rebuild a partial environment. If the
-NFS mount does not support hardlinks, add `--link-mode copy` (slower, but avoids
-repeated hardlink failures).
+the local filesystem. Use `--reuse` to validate an existing venv without
+reinstalling, or `--force` to rebuild it. If the NFS mount does not support
+hardlinks, add `--link-mode copy` (slower, but avoids repeated hardlink
+failures). The setup step only normalizes the top-level venv directories; it
+does not recursively `chmod` every package file on NFS.
 
 Use the venv Python for both the driver and Ray workers:
 

@@ -50,24 +50,14 @@ def _install_args(wheelhouse: str | None) -> list[str]:
     return args
 
 
-def build_environment(
+def _install_environment(
     dest: Path,
     *,
     python: str,
-    force: bool,
     wheelhouse: str | None,
-    check: bool,
     cache_dir: str | Path | None,
     link_mode: str,
-) -> Path:
-    dest = dest.expanduser().resolve()
-    if dest.exists():
-        if not force:
-            raise RuntimeError(
-                f"Environment already exists: {dest}. Use --force to rebuild."
-            )
-        shutil.rmtree(dest)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+) -> None:
     cache = (
         Path(cache_dir).expanduser().resolve()
         if cache_dir
@@ -128,13 +118,63 @@ def build_environment(
             env=env,
         )
 
-    _run(["chmod", "-R", "a+rX", str(dest)])
+
+def build_environment(
+    dest: Path,
+    *,
+    python: str,
+    force: bool,
+    reuse: bool,
+    wheelhouse: str | None,
+    check: bool,
+    cache_dir: str | Path | None,
+    link_mode: str,
+) -> Path:
+    dest = dest.expanduser().resolve()
+    if force and reuse:
+        raise ValueError("--force and --reuse are mutually exclusive")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    reused = False
+    if dest.exists():
+        if force:
+            shutil.rmtree(dest)
+        elif reuse:
+            if not _venv_python(dest).is_file():
+                raise RuntimeError(
+                    f"Cannot reuse {dest}: {_venv_python(dest)} is missing"
+                )
+            reused = True
+            print(f"Reusing existing environment at {dest}", flush=True)
+        else:
+            raise RuntimeError(
+                f"Environment already exists: {dest}. "
+                "Use --reuse to validate it or --force to rebuild."
+            )
+
+    if not reused:
+        _install_environment(
+            dest,
+            python=python,
+            wheelhouse=wheelhouse,
+            cache_dir=cache_dir,
+            link_mode=link_mode,
+        )
+
+    # Workers run as the same user in this KubeRay image. A recursive chmod
+    # over an NFS venv is extremely slow, so only normalize the top-level
+    # directories. Files installed by uv already have normal read/execute bits.
+    for path in (dest, dest / "bin", dest / "lib"):
+        if path.exists():
+            path.chmod(0o755)
+
     metadata = {
         "created_at": utc_now(),
         "python": python,
         "dest": str(dest),
         "packages": list(GPU_PACKAGES),
         "wheelhouse": wheelhouse,
+        "reused": reused,
     }
     (dest / "transcription_environment.json").write_text(
         json.dumps(metadata, indent=2) + "\n",
@@ -157,7 +197,13 @@ def main(argv: list[str] | None = None) -> int:
         default=sys.executable,
         help="Base Python used to create the venv (default: current interpreter)",
     )
-    parser.add_argument("--force", action="store_true", help="Replace an existing env")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--force", action="store_true", help="Replace an existing env")
+    mode.add_argument(
+        "--reuse",
+        action="store_true",
+        help="Reuse an existing venv and only run post-install checks",
+    )
     parser.add_argument(
         "--wheelhouse",
         help="Optional local wheel directory used with --find-links",
@@ -184,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.dest),
             python=args.python,
             force=args.force,
+            reuse=args.reuse,
             wheelhouse=args.wheelhouse,
             check=args.check,
             cache_dir=args.cache_dir,
