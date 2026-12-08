@@ -10,21 +10,59 @@ from pathlib import Path
 
 from .artifacts import utc_now
 
+# The Ray worker image (rayproject/ray:2.56.1-py312-gpu) is CUDA 12.1 and the
+# cluster GPUs are Pascal (sm_61). PyPI's default torch wheels are built for
+# CUDA 12.8+ and no longer ship pre-Volta kernels, and every official vLLM
+# wheel requires compute capability 7.0+. The worker environment therefore
+# has to come from the last Pascal-capable sources:
+#
+#   * torch 2.10.0+cu126 wheels: cu126 is the last torch wheel line that
+#     still carries sm_6x kernels. The bundled CUDA 12.6 runtime works on
+#     the CUDA 12.1 image through CUDA minor-version compatibility
+#     (driver >= 525.60.13, which Pascal cards still have).
+#   * vLLM from the uaysk/vllm-pascal fork (pinned in
+#     scripts/build_vllm_pascal_wheel.sh), which adds pre-Volta attention
+#     backends and is validated with Qwen3-ASR on Tesla P40. The fork only
+#     exists as a source tree, so its wheel must be built once with that
+#     script and passed to this setup through --wheelhouse.
+TORCH_INDEX_URL = "https://download.pytorch.org/whl/cu126"
+TORCH_PACKAGES = (
+    "torch==2.10.0+cu126",
+    "torchvision==0.25.0+cu126",
+    "torchaudio==2.10.0+cu126",
+)
+VLLM_PASCAL_SPEC = "vllm==0.14.0+pascal"
+VLLM_PASCAL_COMMIT = "36e14f2c10081d020c4b372884ad67345804c6b7"
+
 GPU_PACKAGES = (
     "ray[data]==2.56.1",
-    "qwen-asr[vllm]>=0.0.6",
+    # No [vllm] extra: it pins the official vllm, whose wheels have no sm_61
+    # kernels. vLLM itself comes from the Pascal fork wheel in the wheelhouse.
+    "qwen-asr>=0.0.6",
     "pyannote-audio>=4.2.0",
+    # torchcodec >=0.14 wheels link against CUDA 13 and cannot load next to
+    # the cu126 torch stack. 0.13.0 is the last CUDA-12-compatible line; it
+    # still cannot decode on the workers (no system ffmpeg in the ray image),
+    # which is why the diarization stage feeds pyannote preloaded waveforms.
+    "torchcodec==0.13.0",
     "boto3>=1.44.19",
     "python-dotenv",
     "librosa>=1.0.1",
     "soundfile>=0.14.0",
     "av>=14",
+    VLLM_PASCAL_SPEC,
 )
 
 CHECK_SCRIPT = """
 import av, librosa, soundfile, torch, vllm, qwen_asr, pyannote.audio
 print("python", __import__("sys").version.split()[0])
-print("torch", torch.__version__, "cuda", torch.cuda.is_available())
+print("torch", torch.__version__, "cuda", torch.version.cuda)
+archs = torch.cuda.get_arch_list()
+print("torch cuda archs", archs)
+if not any(a in archs for a in ("sm_60", "sm_61", "compute_60", "compute_61")):
+    raise SystemExit(
+        f"torch {torch.__version__} has no Pascal (sm_6x) kernels: {archs}"
+    )
 print("vllm", vllm.__version__)
 print("librosa", librosa.__version__)
 print("soundfile", soundfile.__version__)
@@ -50,6 +88,30 @@ def _install_args(wheelhouse: str | None) -> list[str]:
     return args
 
 
+def _validate_wheelhouse(wheelhouse: str | None) -> None:
+    """Fail fast if the Pascal vLLM fork wheel is missing.
+
+    The fork is only published as a source tree, so its wheel has to be
+    built once (scripts/build_vllm_pascal_wheel.sh) and supplied through
+    --wheelhouse; without it the resolver would pull the official vLLM
+    wheel, which has no sm_61 kernels.
+    """
+    if not wheelhouse:
+        raise RuntimeError(
+            "--wheelhouse is required: the Pascal (sm_61) vLLM fork is not "
+            "on PyPI. Build its wheel with scripts/build_vllm_pascal_wheel.sh "
+            "and pass the wheelhouse directory."
+        )
+    wheelhouse_path = Path(wheelhouse).expanduser()
+    if not wheelhouse_path.is_dir() or not any(
+        wheelhouse_path.glob("vllm-0.14.0+pascal-*.whl")
+    ):
+        raise RuntimeError(
+            f"No vllm-0.14.0+pascal-*.whl found in {wheelhouse_path}. "
+            "Build it with scripts/build_vllm_pascal_wheel.sh first."
+        )
+
+
 def _install_environment(
     dest: Path,
     *,
@@ -69,6 +131,12 @@ def _install_environment(
     # to copy every installed file from the local cache to NFS.
     env["UV_CACHE_DIR"] = str(cache)
     env["UV_LINK_MODE"] = link_mode
+
+    # The +cu126 torch wheels only exist on the PyTorch index, so it has to
+    # be added on top of PyPI. Never make it the primary index: it shadows a
+    # few PyPI packages with stale versions.
+    index_args = ["--extra-index-url", TORCH_INDEX_URL]
+    packages = [*TORCH_PACKAGES, *GPU_PACKAGES]
 
     uv = shutil.which("uv")
     if uv:
@@ -95,8 +163,13 @@ def _install_environment(
                 "install",
                 "--python",
                 str(_venv_python(dest)),
+                # Consider every index, otherwise the first index that has
+                # torch (PyPI) wins and the +cu126 wheels are never picked.
+                "--index-strategy",
+                "unsafe-best-match",
+                *index_args,
                 *_install_args(wheelhouse),
-                *GPU_PACKAGES,
+                *packages,
             ],
             env=env,
         )
@@ -113,7 +186,9 @@ def _install_environment(
                 "pip",
                 "install",
                 "--no-cache-dir",
-                *GPU_PACKAGES,
+                *index_args,
+                *_install_args(wheelhouse),
+                *packages,
             ],
             env=env,
         )

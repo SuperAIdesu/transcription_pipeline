@@ -27,6 +27,28 @@ class PyannoteDiarizer:
         pipeline.to(self._device)
         self._pipeline = pipeline
 
+    def _waveform_file(self, audio_path: Path) -> dict:
+        """Load audio as an in-memory waveform dict for pyannote.
+
+        pyannote.audio 4.x reads file paths through torchcodec, which needs a
+        system FFmpeg the Ray worker image does not ship (PyAV's bundled
+        FFmpeg libraries have mangled sonames and cannot satisfy it either).
+        Loading here with soundfile and passing a {'waveform': ...} dict keeps
+        diarization on the same wheel-bundled decoders the rest of the
+        pipeline already uses.
+        """
+        import soundfile as sf
+
+        data, sample_rate = sf.read(
+            str(audio_path), dtype="float32", always_2d=True
+        )
+        mono = data.mean(axis=1, dtype="float32")
+        return {
+            "uri": audio_path.stem,
+            "waveform": self._torch.from_numpy(mono)[None, :],
+            "sample_rate": sample_rate,
+        }
+
     def diarize(
         self,
         audio_path: Path,
@@ -40,7 +62,7 @@ class PyannoteDiarizer:
     ) -> DiarizationResult:
         logger.info("Running diarization on %s", audio_path)
         output = self._pipeline(
-            str(audio_path),
+            self._waveform_file(audio_path),
             num_speakers=num_speakers,
             min_speakers=min_speakers,
             max_speakers=max_speakers,

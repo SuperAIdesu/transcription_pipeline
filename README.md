@@ -56,6 +56,12 @@ running the Python client; artifacts come back through S3.
 No system `ffmpeg` binary is needed. Audio decoding uses librosa/soundfile,
 with PyAV as the fallback for AAC/M4A/MP4; both ship their native libraries in
 wheels. PyAV is also used as the duration fallback for non-libsndfile formats.
+The diarization stage likewise loads the canonical 16 kHz WAV with soundfile
+and passes the waveform to pyannote: `pyannote.audio` 4.x reads file paths
+through torchcodec, which requires a system FFmpeg that the worker image does
+not include (and torchcodec wheels from 0.14 on link against CUDA 13, so the
+environment pins `torchcodec==0.13.0` to stay compatible with the cu126 torch
+stack).
 
 ### Shared worker environment on `/data`
 
