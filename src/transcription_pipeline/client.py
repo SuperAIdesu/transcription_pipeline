@@ -178,6 +178,7 @@ class RayTranscriptionClient:
         runtime_env: dict[str, Any] | None = None,
         *,
         include_hf_token: bool = True,
+        include_s3_config: bool = True,
     ) -> dict[str, Any] | None:
         env = dict(self.runtime_env)
         if self.code_dir is not None:
@@ -187,6 +188,12 @@ class RayTranscriptionClient:
             env_vars = dict(env.get("env_vars", {}))
             env_vars.setdefault("PYTHONPYCACHEPREFIX", "/tmp/pycache")
             env_vars.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+            env["env_vars"] = env_vars
+        s3_config = getattr(self.s3, "config", None)
+        if include_s3_config and s3_config is not None:
+            env_vars = dict(env.get("env_vars", {}))
+            for key, value in s3_config.to_env().items():
+                env_vars.setdefault(key, value)
             env["env_vars"] = env_vars
         if include_hf_token and self.hf_token:
             env_vars = dict(env.get("env_vars", {}))
@@ -294,7 +301,10 @@ class RayTranscriptionClient:
         self.job_client.submit_job(
             entrypoint=entrypoint,
             submission_id=submission_id,
-            runtime_env=self._runtime_env(include_hf_token=False),
+            runtime_env=self._runtime_env(
+                include_hf_token=False,
+                include_s3_config=False,
+            ),
             metadata={"cleanup_for": job_id},
         )
         deadline = time.monotonic() + (timeout or self.cleanup_timeout)

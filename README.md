@@ -147,13 +147,11 @@ TRANSCRIPTION_REMOTE_ROOT=/data/transcription
 TRANSCRIPTION_VENV_PYTHON=/data/venvs/transcription-2.56.1/bin/python
 ```
 
-`HF_TOKEN` is read from the local environment or `.env` by the client and sent
-to the Ray job through `runtime_env.env_vars`. It is never included in the
-serialized job request. Ray stores runtime environment values in job metadata,
-so treat the Ray dashboard/job API as a secret-bearing interface. The cluster
-job also needs the S3 settings above to
-upload artifacts; set them in the worker environment/image, or pass them
-explicitly:
+`HF_TOKEN` and the S3 settings above are read from the local environment or
+`.env` by the client and sent to the Ray job through `runtime_env.env_vars`.
+The job has no access to the client's `.env`, so this forwarding is required
+for staged input downloads and artifact uploads. Values passed explicitly via
+`runtime_env` take precedence:
 
 ```python
 client = RayTranscriptionClient(
@@ -166,6 +164,10 @@ client = RayTranscriptionClient(
     }
 )
 ```
+
+Secrets are never included in the serialized job request. Ray stores runtime
+environment values in job metadata, so treat the Ray dashboard/job API as a
+secret-bearing interface.
 
 ## CLI
 

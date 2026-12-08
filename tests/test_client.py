@@ -4,6 +4,7 @@ from pathlib import Path
 
 from transcription_pipeline.client import RayTranscriptionClient
 from transcription_pipeline.config import TranscriptionRequest
+from transcription_pipeline.s3 import S3ArtifactStore, S3Config
 
 
 class FakeJobClient:
@@ -135,3 +136,59 @@ def test_per_job_runtime_env_keeps_hf_token() -> None:
 
     env_vars = fake.calls[0]["runtime_env"]["env_vars"]
     assert env_vars == {"HF_TOKEN": "hf_secret", "CUSTOM_FLAG": "1"}
+
+
+def test_s3_config_is_forwarded_to_remote_job() -> None:
+    store = S3ArtifactStore(
+        S3Config(
+            bucket="my-bucket",
+            prefix="my-prefix",
+            endpoint_url="https://s3.example.com",
+            region="us-east-1",
+            access_key_id="access",
+            secret_access_key="secret",
+            session_token="token",
+            verify=False,
+        )
+    )
+    client = RayTranscriptionClient(
+        "http://localhost:8265",
+        s3=store,
+        hf_token="hf_secret",
+        code_dir=None,
+    )
+    fake = FakeJobClient()
+    client._job_client = fake
+
+    client.submit(TranscriptionRequest(input_path="/data/meeting.mp3"))
+
+    env_vars = fake.calls[0]["runtime_env"]["env_vars"]
+    assert env_vars["TRANSCRIPTION_S3_BUCKET"] == "my-bucket"
+    assert env_vars["TRANSCRIPTION_S3_PREFIX"] == "my-prefix"
+    assert env_vars["TRANSCRIPTION_S3_ENDPOINT_URL"] == "https://s3.example.com"
+    assert env_vars["TRANSCRIPTION_S3_VERIFY"] == "false"
+    assert env_vars["AWS_DEFAULT_REGION"] == "us-east-1"
+    assert env_vars["AWS_ACCESS_KEY_ID"] == "access"
+    assert env_vars["AWS_SECRET_ACCESS_KEY"] == "secret"
+    assert env_vars["AWS_SESSION_TOKEN"] == "token"
+
+
+def test_per_job_env_overrides_forwarded_s3_config() -> None:
+    store = S3ArtifactStore(S3Config(bucket="my-bucket"))
+    client = RayTranscriptionClient(
+        "http://localhost:8265",
+        s3=store,
+        hf_token="hf_secret",
+        code_dir=None,
+    )
+    fake = FakeJobClient()
+    client._job_client = fake
+
+    client.submit(
+        TranscriptionRequest(input_path="/data/meeting.mp3"),
+        runtime_env={"env_vars": {"TRANSCRIPTION_S3_BUCKET": "other-bucket"}},
+    )
+
+    env_vars = fake.calls[0]["runtime_env"]["env_vars"]
+    assert env_vars["TRANSCRIPTION_S3_BUCKET"] == "other-bucket"
+    assert "AWS_ACCESS_KEY_ID" not in env_vars

@@ -37,6 +37,7 @@ class S3Config:
     region: str | None = None
     access_key_id: str | None = None
     secret_access_key: str | None = None
+    session_token: str | None = None
     verify: bool = True
 
     @classmethod
@@ -68,8 +69,31 @@ class S3Config:
             region=region,
             access_key_id=os.getenv("AWS_ACCESS_KEY_ID") or None,
             secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY") or None,
+            session_token=os.getenv("AWS_SESSION_TOKEN") or None,
             verify=_as_bool(os.getenv("TRANSCRIPTION_S3_VERIFY"), True),
         )
+
+    def to_env(self) -> dict[str, str]:
+        """Return environment variables that reproduce this config elsewhere.
+
+        Ray jobs do not see the client's ``.env``, so the resolved values are
+        forwarded through ``runtime_env.env_vars`` when a job is submitted.
+        """
+        env = {
+            "TRANSCRIPTION_S3_BUCKET": self.bucket,
+            "TRANSCRIPTION_S3_PREFIX": self.prefix,
+            "TRANSCRIPTION_S3_VERIFY": "true" if self.verify else "false",
+        }
+        for key, value in (
+            ("TRANSCRIPTION_S3_ENDPOINT_URL", self.endpoint_url),
+            ("AWS_DEFAULT_REGION", self.region),
+            ("AWS_ACCESS_KEY_ID", self.access_key_id),
+            ("AWS_SECRET_ACCESS_KEY", self.secret_access_key),
+            ("AWS_SESSION_TOKEN", self.session_token),
+        ):
+            if value:
+                env[key] = value
+        return env
 
 
 class S3ArtifactStore:
@@ -107,6 +131,7 @@ class S3ArtifactStore:
                 region_name=self.config.region,
                 aws_access_key_id=self.config.access_key_id,
                 aws_secret_access_key=self.config.secret_access_key,
+                aws_session_token=self.config.session_token,
                 verify=self.config.verify,
             )
         return self._client_instance
