@@ -30,6 +30,39 @@ def _timestamp_words(chunk: Chunk, output) -> tuple[Word, ...]:
     return tuple(words)
 
 
+_native_qwen3_asr_registered = False
+
+
+def _use_native_qwen3_asr() -> None:
+    """Let the fork's native Qwen3-ASR model serve the ASR architecture.
+
+    qwen-asr 0.0.6 registers its own vLLM plugin classes on import, but they
+    target the official vLLM 0.14 processor API; the vllm-pascal fork is
+    based on a newer vLLM whose multimodal API moved
+    BaseMultiModalProcessor._get_data_parser to
+    BaseProcessingInfo.build_data_parser (v0.16), so the plugin's processor
+    is rejected with a ValueError during engine init. The fork ships the
+    same model natively in vllm.model_executor.models.qwen3_asr and it is
+    the implementation validated on Pascal, so re-register it using the
+    same public ModelRegistry.register_model API that qwen-asr uses.
+
+    Must run before the first vLLM engine resolves the architecture:
+    vLLM caches the architecture lookup per model config.
+    """
+    global _native_qwen3_asr_registered
+    if _native_qwen3_asr_registered:
+        return
+    from vllm import ModelRegistry
+    from vllm.model_executor.models.qwen3_asr import (
+        Qwen3ASRForConditionalGeneration,
+    )
+
+    ModelRegistry.register_model(
+        "Qwen3ASRForConditionalGeneration", Qwen3ASRForConditionalGeneration
+    )
+    _native_qwen3_asr_registered = True
+
+
 class QwenVLLMTranscribeAligner:
     """Combined Qwen3-ASR + forced-aligner backend using vLLM.
 
@@ -50,6 +83,7 @@ class QwenVLLMTranscribeAligner:
         import torch
         from qwen_asr import Qwen3ASRModel
 
+        _use_native_qwen3_asr()
         self._torch = torch
         self._align = align
         self._device = "cuda:0"
@@ -59,6 +93,17 @@ class QwenVLLMTranscribeAligner:
             "gpu_memory_utilization": gpu_memory_utilization,
             "max_inference_batch_size": max(1, batch_size),
             "max_new_tokens": max_new_tokens,
+            # vllm-pascal P40-validated engine settings. enforce_eager is
+            # required on this stack: the fork's compat shim skips
+            # registering the flashinfer_rotary_embedding custom op on
+            # torch 2.10, but the compilation passes import it
+            # unconditionally, which kills EngineCore during model load
+            # unless compilation is disabled.
+            "enforce_eager": True,
+            "async_scheduling": False,
+            "enable_prefix_caching": False,
+            "enable_chunked_prefill": False,
+            "max_num_seqs": 1,
         }
         if align:
             dtype = (
