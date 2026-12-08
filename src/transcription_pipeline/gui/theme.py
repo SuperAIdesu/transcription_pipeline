@@ -40,13 +40,59 @@ body {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
 .utterance {
-    border: 1px solid var(--color-base-300);
-    border-radius: 0.75rem;
-    padding: 0.75rem 0.9rem;
-    background-color: var(--color-base-100);
+    padding: 0.65rem 0.25rem;
+    border-radius: 0.5rem;
 }
 .utterance:hover {
-    background-color: color-mix(in oklch, var(--color-base-200) 55%, var(--color-base-100));
+    background-color: color-mix(in oklch, var(--color-base-200) 45%, transparent);
+}
+.dropzone {
+    border: 2px dashed color-mix(in oklch, var(--color-base-content) 20%, transparent);
+    border-radius: 0.9rem;
+    padding: 2rem 1rem;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+.dropzone:hover,
+.dropzone-drag {
+    border-color: var(--color-primary);
+    background-color: color-mix(in oklch, var(--color-primary) 6%, transparent);
+}
+.file-chip {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    border: 1px solid var(--color-base-300);
+    border-radius: 0.6rem;
+    padding: 0.5rem 0.75rem;
+}
+.speaker-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+}
+.link-quiet {
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: 0.8rem;
+    color: color-mix(in oklch, var(--color-base-content) 55%, transparent);
+    cursor: pointer;
+    text-decoration: underline dotted;
+    text-underline-offset: 3px;
+}
+.link-quiet:hover {
+    color: var(--color-base-content);
+}
+.empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 2rem 1rem;
+    text-align: center;
+    color: color-mix(in oklch, var(--color-base-content) 55%, transparent);
 }
 .transcript-text {
     white-space: pre-wrap;
@@ -90,6 +136,51 @@ body {
 }
 .transcript-toolbar .q-field {
     margin: 0;
+}
+.q-uploader.dropzone {
+    width: 100%;
+    max-height: none;
+    background: transparent;
+    box-shadow: none;
+}
+.q-uploader.dropzone > .q-uploader__header {
+    position: static;
+    height: 0;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: transparent;
+    color: inherit;
+    border: none;
+}
+.q-uploader.dropzone .q-uploader__header .q-btn {
+    position: static;
+}
+.q-uploader.dropzone .q-uploader__input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 5;
+    cursor: pointer;
+}
+.q-uploader.dropzone .q-uploader__list {
+    padding: 0;
+    min-height: 0;
+    pointer-events: none;
+}
+.q-uploader.dropzone .q-uploader__dnd,
+.q-uploader.dropzone .q-uploader__overlay {
+    background: transparent;
+}
+.q-uploader.dropzone.q-uploader--dnd {
+    border-color: var(--color-primary);
+    background-color: color-mix(in oklch, var(--color-primary) 6%, transparent);
+}
+.tabs-box .q-tab.q-tab--active {
+    background-color: var(--tab-bg, var(--color-base-100));
+    color: var(--color-base-content);
 }
 .footer-note {
     font-size: 0.8rem;

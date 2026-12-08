@@ -17,18 +17,6 @@ from .stages import (
 from .transcript import format_duration
 from .transcript_view import build_transcript_view
 
-# daisyUI styles the active tab of `tabs-box` through its own state classes,
-# which Quasar's QTab does not set; mirror daisyUI's active look for the
-# Quasar active class so the hybrid control reads correctly.
-_TAB_CSS = """
-<style>
-.tabs-box .q-tab.q-tab--active {
-    background-color: var(--tab-bg, var(--color-base-100));
-    color: var(--color-base-content);
-}
-</style>
-"""
-
 
 def _format_value(value: Any) -> str:
     if value is None:
@@ -102,7 +90,6 @@ class JobView:
         self._detached = False
 
     def build(self) -> None:
-        ui.add_head_html(_TAB_CSS)
         self._build_header()
         self._build_actions()
         self._build_steps()

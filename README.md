@@ -293,16 +293,21 @@ The GUI reads the same `.env` / environment variables as the client:
 
 Workflow:
 
-1. Enter a local audio file or a path that exists on the cluster's shared
-   filesystem. Local files are staged through S3 automatically.
-2. Choose language, speaker constraints, hotwords, output directory, formats,
-   and optional advanced pipeline settings.
+1. Drop in an audio file (staged through S3 automatically) or enter a path that
+   exists on the cluster's shared filesystem.
+2. Optionally set the language and hotwords. Advanced options (speaker count,
+   output directory, formats, alignment) and connection settings are collapsed
+   by default.
 3. Submit and follow preparation, diarization, chunking, ASR, upload, and
    download stages from the live logs.
 4. On success the artifacts are downloaded to the local output directory and
    verified. S3 objects and cluster scratch are then deleted automatically.
    Local files remain.
-5. Failed jobs keep their S3/cluster artifacts for debugging; use the Cleanup
+5. Inspect the interactive transcript: search, filter by speaker, toggle word
+   timings, and rename speaker labels. Renames are display-level and carry
+   into the txt/srt/vtt downloads. Select one or more artifact formats to
+   download directly or as a zip.
+6. Failed jobs keep their S3/cluster artifacts for debugging; use the Clean up
    button when they are no longer needed.
 
 The GUI intentionally supports one active job at a time and does not keep a job

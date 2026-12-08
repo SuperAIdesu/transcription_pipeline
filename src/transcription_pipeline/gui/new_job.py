@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from nicegui import context, events, ui
+from nicegui import events, ui
 
 from ..config import LANGUAGE_ALIASES, OUTPUT_FORMATS
 from ..hotwords import parse_hotwords
@@ -26,66 +26,6 @@ from .session import (
 
 LANGUAGES = sorted({value for value in LANGUAGE_ALIASES.values()})
 ACCEPT_AUDIO = 'audio/*,.mp3,.wav,.m4a,.flac'
-
-# Quasar overrides that turn the QUploader into the dashed ".dropzone" defined in
-# theme.py. The default header is collapsed to zero height (never replaced -- it
-# hosts the hidden file input) and the input itself is stretched over the whole
-# uploader so the entire dropzone is the native click target. Drag-over is
-# bridged from Quasar's own "q-uploader--dnd" hook.
-_DROPZONE_CSS = """
-.q-uploader.dropzone {
-    width: 100%;
-    max-height: none;
-    background: transparent;
-    box-shadow: none;
-}
-.q-uploader.dropzone > .q-uploader__header {
-    position: static;
-    height: 0;
-    min-height: 0;
-    margin: 0;
-    padding: 0;
-    overflow: hidden;
-    background: transparent;
-    color: inherit;
-    border: none;
-}
-.q-uploader.dropzone .q-uploader__header .q-btn {
-    position: static;
-}
-.q-uploader.dropzone .q-uploader__input {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    z-index: 5;
-    cursor: pointer;
-}
-.q-uploader.dropzone .q-uploader__list {
-    padding: 0;
-    min-height: 0;
-    pointer-events: none;
-}
-.q-uploader.dropzone .q-uploader__dnd,
-.q-uploader.dropzone .q-uploader__overlay {
-    background: transparent;
-}
-.q-uploader.dropzone.q-uploader--dnd {
-    border-color: var(--color-primary);
-    background-color: color-mix(in oklch, var(--color-primary) 6%, transparent);
-}
-"""
-
-_styled_clients: set[str] = set()
-
-
-def _ensure_dropzone_css() -> None:
-    """Add the QUploader overrides once per client page."""
-    client_id = context.client.id
-    if client_id in _styled_clients:
-        return
-    _styled_clients.add(client_id)
-    ui.add_head_html(f"<style>{_DROPZONE_CSS}</style>")
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -144,7 +84,6 @@ def build_new_job_form(
 ) -> None:
     defaults = request_defaults()
     connection_defaults = ConnectionSettings.from_env()
-    _ensure_dropzone_css()
 
     with ui.column().classes("w-full max-w-2xl mx-auto gap-4"):
         with ui.row().classes("w-full items-center justify-between gap-4"):
