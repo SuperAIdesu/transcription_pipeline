@@ -104,6 +104,23 @@ class QwenVLLMTranscribeAligner:
             "enable_prefix_caching": False,
             "enable_chunked_prefill": False,
             "max_num_seqs": 1,
+            # The model config advertises max_seq_len=65536; with chunked
+            # prefill disabled the engine then profiles a full-length
+            # forward (~10 GiB peak) and demands KV for one max-length
+            # request (7 GiB). The fleet's smallest cards are 11 GB
+            # (GTX 1080 Ti), so cap the context at the fork's validated
+            # 4096: pipeline chunks are <= 30 s of audio (~750 tokens)
+            # plus <= max_new_tokens, i.e. <= ~2k tokens worst case.
+            "max_model_len": 4096,
+            # The engine profiles the encoder cache with the largest batch
+            # of audio items the per-prompt limit allows (168 x 30 s at the
+            # model's default unlimited audio limit). That profiling pass
+            # alone peaks around 10 GiB and leaves a negative KV-cache
+            # budget on 24 GB P40s. The pipeline always sends exactly one
+            # audio per prompt (qwen-asr emits one waveform per request),
+            # so a per-prompt limit of 1 is exact and collapses the
+            # profiling batch to a single item.
+            "limit_mm_per_prompt": {"audio": 1},
         }
         if align:
             dtype = (
