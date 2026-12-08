@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
-from collections.abc import Iterable
+import zipfile
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..writers import srt_timestamp, vtt_timestamp
 from .forms import GuiError
 
 DOWNLOADABLE_ARTIFACTS = {
@@ -278,3 +281,117 @@ def manifest_summary(loaded: LoadedRun) -> dict[str, Any]:
             else None
         ),
     }
+
+
+def display_speaker(speaker: str, names: Mapping[str, str] | None = None) -> str:
+    """Return the display label for a speaker id, applying display-level renames."""
+    speaker = str(speaker)
+    if names:
+        renamed = str(names.get(speaker, "") or "").strip()
+        if renamed:
+            return renamed
+    return speaker
+
+
+def _utterance_speaker(
+    utterance: Mapping[str, Any], names: Mapping[str, str] | None
+) -> str:
+    return display_speaker(str(utterance.get("speaker", "")), names)
+
+
+def _utterance_start(utterance: Mapping[str, Any]) -> float:
+    try:
+        return float(utterance.get("start", 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _utterance_end(utterance: Mapping[str, Any]) -> float:
+    try:
+        return float(utterance.get("end", 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def render_transcript_txt(
+    utterances: Iterable[Mapping[str, Any]],
+    names: Mapping[str, str] | None = None,
+) -> str:
+    """Render utterances as plain text, mirroring writers.write_txt exactly."""
+    lines = [
+        f"[{vtt_timestamp(_utterance_start(utterance))[:-4]} - "
+        f"{vtt_timestamp(_utterance_end(utterance))[:-4]}] "
+        f"{_utterance_speaker(utterance, names)}: {utterance.get('text', '')}"
+        for utterance in utterances
+    ]
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def render_transcript_srt(
+    utterances: Iterable[Mapping[str, Any]],
+    names: Mapping[str, str] | None = None,
+) -> str:
+    """Render utterances as SRT subtitles, mirroring writers.write_srt exactly."""
+    blocks: list[str] = []
+    for index, utterance in enumerate(utterances, start=1):
+        blocks.append(
+            f"{index}\n"
+            f"{srt_timestamp(_utterance_start(utterance))} --> "
+            f"{srt_timestamp(_utterance_end(utterance))}\n"
+            f"{_utterance_speaker(utterance, names)}: {utterance.get('text', '')}"
+        )
+    return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+
+def render_transcript_vtt(
+    utterances: Iterable[Mapping[str, Any]],
+    names: Mapping[str, str] | None = None,
+) -> str:
+    """Render utterances as WebVTT cues, mirroring writers.write_vtt exactly."""
+    blocks = ["WEBVTT"]
+    for utterance in utterances:
+        blocks.append(
+            f"{vtt_timestamp(_utterance_start(utterance))} --> "
+            f"{vtt_timestamp(_utterance_end(utterance))}\n"
+            f"{_utterance_speaker(utterance, names)}: {utterance.get('text', '')}"
+        )
+    return "\n\n".join(blocks) + "\n"
+
+
+_TEXT_ARTIFACT_RENDERERS = {
+    "transcript.txt": render_transcript_txt,
+    "transcript.srt": render_transcript_srt,
+    "transcript.vtt": render_transcript_vtt,
+}
+
+
+def build_artifacts_zip(
+    output_dir: str | Path,
+    selected_names: Iterable[str],
+    utterances: Iterable[Mapping[str, Any]],
+    names: Mapping[str, str] | None = None,
+) -> bytes:
+    """Build an in-memory zip of the selected artifacts.
+
+    Text formats (txt/srt/vtt) are re-rendered from the utterances with the
+    display-level speaker renames applied; every other artifact is read from
+    disk byte-identically. Unknown or missing artifacts are skipped.
+    """
+    base = Path(output_dir).expanduser().resolve()
+    rows = list(utterances)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        seen: set[str] = set()
+        for name in selected_names:
+            if name in seen or name not in DOWNLOADABLE_ARTIFACTS:
+                continue
+            seen.add(name)
+            renderer = _TEXT_ARTIFACT_RENDERERS.get(name)
+            if renderer is not None:
+                archive.writestr(name, renderer(rows, names))
+                continue
+            path = artifact_path(base, name)
+            if path is None:
+                continue
+            archive.write(path, arcname=name)
+    return buffer.getvalue()
