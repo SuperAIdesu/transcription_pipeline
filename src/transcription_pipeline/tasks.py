@@ -123,6 +123,7 @@ def chunk_audio(
     work_dir: str,
     *,
     max_chunk_s: float,
+    min_turn_s: float,
     min_chunk_s: float,
     pad_s: float,
     merge_chunk_gap_s: float,
@@ -134,12 +135,12 @@ def chunk_audio(
 
     result = DiarizationResult.from_dict(diarization)
     chunks = build_chunks(
-        speech_regions=result.speech_regions,
         speaker_turns=result.exclusive_turns,
         audio_path=Path(canonical_path),
         duration=duration,
         chunks_dir=chunks_dir,
         max_chunk_s=max_chunk_s,
+        min_turn_s=min_turn_s,
         min_chunk_s=min_chunk_s,
         pad_s=pad_s,
         merge_chunk_gap_s=merge_chunk_gap_s,

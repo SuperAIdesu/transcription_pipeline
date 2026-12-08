@@ -95,9 +95,10 @@ class TranscriptionRequest:
     max_chunk_s: float = 30.0
     min_speech_s: float = 0.2
     merge_speech_gap_s: float = 0.25
-    min_chunk_s: float = 0.3
+    min_turn_s: float = 0.4
+    min_chunk_s: float = 0.8
     pad_s: float = 0.15
-    merge_chunk_gap_s: float = 0.25
+    merge_chunk_gap_s: float = 0.8
     utterance_gap_s: float = 0.8
     max_utterance_s: float = 60.0
     batch_size: int = 8
@@ -136,6 +137,8 @@ class TranscriptionRequest:
             raise ValueError("min_chunk_s must be >= 0")
         if self.min_chunk_s > self.max_chunk_s:
             raise ValueError("min_chunk_s must be <= max_chunk_s")
+        if self.min_turn_s < 0:
+            raise ValueError("min_turn_s must be >= 0")
         if self.utterance_gap_s < 0:
             raise ValueError("utterance_gap_s must be >= 0")
         if self.max_utterance_s <= 0:

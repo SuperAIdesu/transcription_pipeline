@@ -213,6 +213,7 @@ def run(request: TranscriptionRequest) -> dict:
                 str(run_dir),
                 str(work_dir),
                 max_chunk_s=request.max_chunk_s,
+                min_turn_s=request.min_turn_s,
                 min_chunk_s=request.min_chunk_s,
                 pad_s=request.pad_s,
                 merge_chunk_gap_s=request.merge_chunk_gap_s,

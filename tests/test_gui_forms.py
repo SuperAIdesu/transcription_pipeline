@@ -33,6 +33,7 @@ def test_draft_defaults_match_core_request() -> None:
     assert request.max_chunk_s == reference.max_chunk_s
     assert request.min_speech_s == reference.min_speech_s
     assert request.merge_speech_gap_s == reference.merge_speech_gap_s
+    assert request.min_turn_s == reference.min_turn_s
     assert request.min_chunk_s == reference.min_chunk_s
     assert request.pad_s == reference.pad_s
     assert request.merge_chunk_gap_s == reference.merge_chunk_gap_s
@@ -48,6 +49,7 @@ def test_request_defaults_exposes_dataclass_defaults() -> None:
     defaults = request_defaults()
     assert defaults["formats"] == TranscriptionRequest(input_path="x").formats
     assert defaults["max_chunk_s"] == 30.0
+    assert defaults["min_turn_s"] == 0.4
     assert "input_path" not in defaults
 
 

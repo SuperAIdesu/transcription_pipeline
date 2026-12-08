@@ -36,6 +36,8 @@ def test_request_validates_worker_count_and_gpu_memory() -> None:
         TranscriptionRequest(input_path="a.wav", max_gpu_workers=0)
     with pytest.raises(ValueError):
         TranscriptionRequest(input_path="a.wav", gpu_memory_utilization=1.5)
+    with pytest.raises(ValueError):
+        TranscriptionRequest(input_path="a.wav", min_turn_s=-0.1)
 
 
 def test_request_rejects_unknown_formats() -> None:

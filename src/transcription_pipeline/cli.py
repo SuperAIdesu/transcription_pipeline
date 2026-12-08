@@ -79,9 +79,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-chunk-s", type=float, default=30.0)
     parser.add_argument("--min-speech-s", type=float, default=0.2)
     parser.add_argument("--merge-speech-gap-s", type=float, default=0.25)
-    parser.add_argument("--min-chunk-s", type=float, default=0.3)
+    parser.add_argument("--min-turn-s", type=float, default=0.4)
+    parser.add_argument("--min-chunk-s", type=float, default=0.8)
     parser.add_argument("--pad-s", type=float, default=0.15)
-    parser.add_argument("--merge-chunk-gap-s", type=float, default=0.25)
+    parser.add_argument("--merge-chunk-gap-s", type=float, default=0.8)
     parser.add_argument("--utterance-gap-s", type=float, default=0.8)
     parser.add_argument("--max-utterance-s", type=float, default=60.0)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -154,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
             max_chunk_s=args.max_chunk_s,
             min_speech_s=args.min_speech_s,
             merge_speech_gap_s=args.merge_speech_gap_s,
+            min_turn_s=args.min_turn_s,
             min_chunk_s=args.min_chunk_s,
             pad_s=args.pad_s,
             merge_chunk_gap_s=args.merge_chunk_gap_s,

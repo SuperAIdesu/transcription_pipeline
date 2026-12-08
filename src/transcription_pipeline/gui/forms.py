@@ -106,6 +106,7 @@ class JobDraft:
     max_chunk_s: float = _REQUEST_DEFAULTS["max_chunk_s"]
     min_speech_s: float = _REQUEST_DEFAULTS["min_speech_s"]
     merge_speech_gap_s: float = _REQUEST_DEFAULTS["merge_speech_gap_s"]
+    min_turn_s: float = _REQUEST_DEFAULTS["min_turn_s"]
     min_chunk_s: float = _REQUEST_DEFAULTS["min_chunk_s"]
     pad_s: float = _REQUEST_DEFAULTS["pad_s"]
     merge_chunk_gap_s: float = _REQUEST_DEFAULTS["merge_chunk_gap_s"]
@@ -160,6 +161,7 @@ class JobDraft:
             max_chunk_s=self.max_chunk_s,
             min_speech_s=self.min_speech_s,
             merge_speech_gap_s=self.merge_speech_gap_s,
+            min_turn_s=self.min_turn_s,
             min_chunk_s=self.min_chunk_s,
             pad_s=self.pad_s,
             merge_chunk_gap_s=self.merge_chunk_gap_s,

@@ -8,7 +8,9 @@ The pipeline:
 1. Canonicalizes the input to 16 kHz mono WAV on a CPU worker using
    librosa/soundfile, with PyAV as the fallback for AAC/M4A/MP4.
 2. Runs pyannote `speaker-diarization-community-1` on one GPU worker.
-3. Derives speech regions and cuts speaker-aware chunks on a CPU worker.
+3. Merges diarization turns into speaker runs and cuts speaker-aware chunks on
+   a CPU worker, joining same-speaker pauses and folding short turns into a
+   neighbour.
 4. Runs `Qwen/Qwen3-ASR-1.7B` + `Qwen/Qwen3-ForcedAligner-0.6B` together
    through the vLLM backend, mapped across up to four 1-GPU Ray workers.
 5. Assembles utterances and writes JSON, TXT, SRT, VTT, and RTTM outputs.
@@ -195,6 +197,7 @@ Useful options:
 --hotwords "Nvidia, Blackwell"
 --num-speakers 2
 --max-chunk-s 30
+--min-turn-s 0.4
 --batch-size 8
 --max-gpu-workers 4
 --gpu-memory-utilization 0.65
