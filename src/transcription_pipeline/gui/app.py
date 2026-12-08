@@ -5,7 +5,8 @@ import os
 from dotenv import load_dotenv
 from nicegui import app, ui
 
-from .components import build_job_view, build_new_job_form
+from .job_view import build_job_view
+from .new_job import build_new_job_form
 from .session import JobSession, preflight
 from .theme import apply_theme
 
@@ -26,26 +27,19 @@ def _env_bool(name: str, default: bool) -> bool:
 def index() -> None:
     apply_theme()
 
-    with (
-        ui.element("header").classes("app-header w-full"),
-        ui.row().classes(
-            "w-full max-w-7xl mx-auto items-center justify-between gap-4 px-5 py-4"
-        ),
-    ):
-        with ui.row().classes("items-center gap-3"):
-            ui.icon("graphic_eq").classes("text-primary").style("font-size: 2rem")
-            with ui.column().classes("gap-0"):
-                ui.label("Transcription Pipeline").classes(
-                    "text-lg font-semibold leading-tight"
-                )
-                ui.label("Local speaker-aware transcription console").classes(
-                    "text-xs muted"
-                )
-        with ui.row().classes("items-center gap-2"):
-            ui.label("NiceGUI").classes("badge badge-ghost badge-sm")
-            ui.label("Tailwind + daisyUI").classes("badge badge-ghost badge-sm")
+    with ui.element("header").classes("app-header navbar w-full"):
+        with ui.row().classes(
+            "w-full max-w-5xl mx-auto items-center justify-between gap-4 px-4 py-3"
+        ):
+            with ui.row().classes("items-center gap-3"):
+                with ui.element("div").classes("eq eq--static"):
+                    for _ in range(5):
+                        ui.element("span")
+                ui.label("Transcription").classes("text-base font-semibold tracking-tight")
 
-    with ui.element("main").classes("app-shell"):
+    with ui.element("main").classes(
+        "w-full max-w-5xl mx-auto px-4 py-6 flex flex-col gap-4"
+    ):
 
         @ui.refreshable
         def content() -> None:
@@ -57,23 +51,12 @@ def index() -> None:
 
         content()
 
-    with (
-        ui.element("footer").classes("w-full"),
-        ui.row().classes(
-            "w-full max-w-7xl mx-auto items-center justify-between gap-2 px-5 py-4 footer-note"
-        ),
-    ):
-        ui.label(
-            "Credentials stay in your environment; the browser only talks to this local server."
-        )
-        ui.label("One job at a time · local or cluster input")
-
 
 def run() -> None:
     ui.run(
         host=os.getenv("TRANSCRIPTION_GUI_HOST", "127.0.0.1"),
         port=int(os.getenv("TRANSCRIPTION_GUI_PORT", "8080")),
-        title="Transcription Pipeline",
+        title="Transcription",
         favicon="🎙️",
         dark=False,
         reload=False,
