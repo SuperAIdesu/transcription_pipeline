@@ -27,18 +27,15 @@ def _env_bool(name: str, default: bool) -> bool:
 def index() -> None:
     apply_theme()
 
-    with ui.element("header").classes("navbar w-full bg-base-100 border-b border-base-300"):
+    with ui.element("header").classes("app-header navbar w-full"):
         with ui.row().classes(
             "w-full max-w-5xl mx-auto items-center justify-between gap-4 px-4 py-3"
         ):
             with ui.row().classes("items-center gap-3"):
-                with ui.element("div").classes(
-                    "flex items-center justify-center w-10 h-10 rounded-xl bg-primary/10"
-                ):
-                    ui.icon("graphic_eq").classes("text-primary").style(
-                        "font-size: 1.4rem"
-                    )
-                ui.label("Transcription").classes("text-lg font-semibold")
+                with ui.element("div").classes("eq eq--static"):
+                    for _ in range(5):
+                        ui.element("span")
+                ui.label("Transcription").classes("text-base font-semibold tracking-tight")
 
     with ui.element("main").classes(
         "w-full max-w-5xl mx-auto px-4 py-6 flex flex-col gap-4"

@@ -51,12 +51,12 @@ def _status_line(label: str, value: str, *, ok: bool) -> None:
         ui.icon("check_circle" if ok else "warning").classes(
             "text-success" if ok else "text-warning"
         ).style("font-size: 1rem")
-        ui.label(label).classes("text-xs font-semibold w-20")
-        ui.label(value).classes("text-xs muted break-all")
+        ui.label(label).classes("text-xs muted w-20 shrink-0")
+        ui.label(value).classes("text-xs break-all")
 
 
 async def _confirm_replace(path: Path) -> bool:
-    with ui.dialog() as dialog, ui.card().classes("app-card p-6 max-w-md"):
+    with ui.dialog() as dialog, ui.card().classes("sheet p-6 max-w-md"):
         ui.label("Replace existing files?").classes("text-lg font-semibold")
         ui.label(
             f"The output directory already contains files:\n{path}\n\n"
@@ -85,10 +85,8 @@ def build_new_job_form(
     defaults = request_defaults()
     connection_defaults = ConnectionSettings.from_env()
 
-    with ui.column().classes("w-full max-w-2xl mx-auto gap-4"):
-        with ui.row().classes("w-full items-center justify-between gap-4"):
-            ui.label("New transcription").classes("text-2xl font-semibold")
-            ui.label("One job at a time").classes("badge badge-ghost")
+    with ui.column().classes("w-full max-w-xl mx-auto gap-4"):
+        ui.label("New transcription").classes("text-xl font-semibold tracking-tight")
 
         blocking = [
             warning for warning in preflight.warnings if not warning.startswith("HF_TOKEN")
@@ -108,9 +106,10 @@ def build_new_job_form(
                 ui.icon("warning")
                 ui.label(hf_warning).classes("text-sm")
 
-        with ui.element("section").classes("app-card p-5 w-full"):
-            ui.label("Source").classes("text-sm font-semibold")
-            source_box = ui.column().classes("w-full gap-2 mt-3")
+        with ui.element("section").classes(
+            "sheet p-5 sm:p-7 w-full flex flex-col gap-5"
+        ):
+            source_box = ui.column().classes("w-full gap-2")
 
             state: dict[str, Any] = {
                 "mode": "upload",  # "upload" | "path"
@@ -211,11 +210,11 @@ def build_new_job_form(
                             .classes("dropzone")
                         )
                         with uploader.add_slot("list"):
-                            with ui.column().classes("items-center gap-1 w-full"):
-                                ui.icon("cloud_upload").classes("muted").style(
-                                    "font-size: 2.25rem"
-                                )
-                                ui.label("Drop an audio file or browse").classes(
+                            with ui.column().classes("items-center gap-3 w-full"):
+                                with ui.element("div").classes("eq eq--static eq--lg"):
+                                    for _ in range(5):
+                                        ui.element("span")
+                                ui.label("Drop audio or browse").classes(
                                     "text-sm muted"
                                 )
                     ui.button(
@@ -232,9 +231,9 @@ def build_new_job_form(
 
             render_source()
 
-        with ui.element("section").classes("app-card p-4 w-full"):
-            ui.label("Options").classes("text-sm font-semibold")
-            with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3"):
+            ui.element("div").classes("sheet-divider")
+
+            with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3"):
                 language = (
                     ui.select(
                         options=["Auto", *LANGUAGES],
@@ -250,128 +249,139 @@ def build_new_job_form(
                     .classes("w-full")
                 )
 
-        with ui.element("details").classes("collapse collapse-arrow app-card w-full"):
-            with ui.element("summary").classes(
-                "collapse-title px-4 py-2 text-sm font-semibold"
-            ):
-                ui.label("Advanced options")
-            with ui.element("div").classes("collapse-content"):
-                with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3"):
-                    num_speakers = (
-                        ui.number("Exact speaker count", value=None, step=1, min=1)
-                        .props("outlined dense")
-                        .classes("w-full")
-                    )
-                    num_speakers.tooltip(
-                        "Leave blank unless the number of speakers is known."
-                    )
-                    output_dir = (
-                        ui.input(
-                            "Local output directory",
-                            placeholder="default: runs/<input stem>",
-                        )
-                        .props("outlined dense")
-                        .classes("w-full")
-                    )
-                with ui.column().classes("w-full gap-1 pt-3"):
-                    ui.label("Output formats").classes("text-xs muted")
-                    with ui.element("div").classes("grid grid-cols-2 gap-x-3 gap-y-1"):
-                        format_checks = {
-                            fmt: ui.checkbox(fmt, value=True).props("dense")
-                            for fmt in OUTPUT_FORMATS
-                            if fmt != "json"
-                        }
-                    ui.label("JSON is always included for the in-app viewer.").classes(
-                        "text-xs muted"
-                    )
-                align = ui.switch(
-                    "Word-level alignment", value=bool(defaults["align"])
-                ).props("dense")
+            ui.element("div").classes("sheet-divider")
 
-        with ui.element("details").classes("collapse collapse-arrow app-card w-full"):
-            with ui.element("summary").classes(
-                "collapse-title px-4 py-2 text-sm font-semibold"
-            ):
-                ui.label("Connection")
-            with ui.element("div").classes("collapse-content"):
-                with ui.element("div").classes("grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3"):
-                    ray_address = (
-                        ui.input("Ray address", value=connection_defaults.ray_address)
-                        .props("outlined dense")
-                        .classes("w-full")
-                    )
-                    remote_root = (
-                        ui.input("Remote root", value=connection_defaults.remote_root)
-                        .props("outlined dense")
-                        .classes("w-full")
-                    )
-                    code_dir = (
-                        ui.input(
-                            "Code directory",
-                            value=connection_defaults.code_dir or "",
-                            placeholder="auto-detect",
+            with ui.element("details").classes("collapse collapse-arrow w-full"):
+                with ui.element("summary").classes(
+                    "collapse-title px-0 py-2 text-sm font-semibold"
+                ):
+                    ui.label("Advanced options")
+                with ui.element("div").classes("collapse-content px-0"):
+                    with ui.element("div").classes(
+                        "grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2"
+                    ):
+                        num_speakers = (
+                            ui.number("Exact speaker count", value=None, step=1, min=1)
+                            .props("outlined dense")
+                            .classes("w-full")
                         )
-                        .props("outlined dense")
-                        .classes("w-full")
-                    )
-                    python_executable = (
-                        ui.input(
-                            "Driver Python fallback",
-                            value=connection_defaults.python_executable,
+                        num_speakers.tooltip(
+                            "Leave blank unless the number of speakers is known."
                         )
-                        .props("outlined dense")
-                        .classes("w-full")
-                    )
-                    venv_python = (
-                        ui.input(
-                            "Shared venv Python",
-                            value=connection_defaults.venv_python or "",
-                            placeholder="/data/venvs/transcription-2.56.1/bin/python",
+                        output_dir = (
+                            ui.input(
+                                "Local output directory",
+                                placeholder="default: runs/<input stem>",
+                            )
+                            .props("outlined dense")
+                            .classes("w-full")
                         )
-                        .props("outlined dense")
-                        .classes("w-full")
-                    )
-                with ui.column().classes("w-full gap-1 pt-3"):
-                    _status_line(
-                        "S3",
-                        preflight.s3_detail,
-                        ok=preflight.s3_configured,
-                    )
-                    _status_line(
-                        "HF token",
-                        "set" if preflight.hf_token else "not set",
-                        ok=preflight.hf_token,
-                    )
-                    _status_line(
-                        "Ray package",
-                        "available" if preflight.ray_available else "missing",
-                        ok=preflight.ray_available,
-                    )
-                    _status_line(
-                        "Code dir",
-                        preflight.detected_code_dir or "use auto-detect",
-                        ok=preflight.detected_code_dir is not None,
-                    )
-                    _status_line(
-                        "Worker venv",
-                        preflight.venv_python or "not set",
-                        ok=bool(preflight.venv_python),
-                    )
+                    with ui.column().classes("w-full gap-1 pt-3"):
+                        ui.label("Output formats").classes("text-xs muted")
+                        with ui.element("div").classes(
+                            "grid grid-cols-2 gap-x-3 gap-y-1"
+                        ):
+                            format_checks = {
+                                fmt: ui.checkbox(fmt, value=True).props("dense")
+                                for fmt in OUTPUT_FORMATS
+                                if fmt != "json"
+                            }
+                        ui.label(
+                            "JSON is always included for the in-app viewer."
+                        ).classes("text-xs muted")
+                    align = ui.switch(
+                        "Word-level alignment", value=bool(defaults["align"])
+                    ).props("dense")
 
-        submit = (
-            ui.button("Transcribe", color=None, on_click=lambda: _submit())
-            .props("unelevated no-caps")
-            .classes("btn btn-primary w-full sm:w-auto")
-        )
-        if not preflight.can_submit:
-            submit.disable()
-            submit.tooltip(
-                "S3 must be configured and ray must be installed before submitting."
-            )
+            with ui.element("details").classes("collapse collapse-arrow w-full"):
+                with ui.element("summary").classes(
+                    "collapse-title px-0 py-2 text-sm font-semibold"
+                ):
+                    ui.label("Connection")
+                with ui.element("div").classes("collapse-content px-0"):
+                    with ui.element("div").classes(
+                        "grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2"
+                    ):
+                        ray_address = (
+                            ui.input("Ray address", value=connection_defaults.ray_address)
+                            .props("outlined dense")
+                            .classes("w-full")
+                        )
+                        remote_root = (
+                            ui.input("Remote root", value=connection_defaults.remote_root)
+                            .props("outlined dense")
+                            .classes("w-full")
+                        )
+                        code_dir = (
+                            ui.input(
+                                "Code directory",
+                                value=connection_defaults.code_dir or "",
+                                placeholder="auto-detect",
+                            )
+                            .props("outlined dense")
+                            .classes("w-full")
+                        )
+                        python_executable = (
+                            ui.input(
+                                "Driver Python fallback",
+                                value=connection_defaults.python_executable,
+                            )
+                            .props("outlined dense")
+                            .classes("w-full")
+                        )
+                        venv_python = (
+                            ui.input(
+                                "Shared venv Python",
+                                value=connection_defaults.venv_python or "",
+                                placeholder="/data/venvs/transcription-2.56.1/bin/python",
+                            )
+                            .props("outlined dense")
+                            .classes("w-full")
+                        )
+                    with ui.column().classes("w-full gap-1 pt-3"):
+                        _status_line(
+                            "S3",
+                            preflight.s3_detail,
+                            ok=preflight.s3_configured,
+                        )
+                        _status_line(
+                            "HF token",
+                            "set" if preflight.hf_token else "not set",
+                            ok=preflight.hf_token,
+                        )
+                        _status_line(
+                            "Ray package",
+                            "available" if preflight.ray_available else "missing",
+                            ok=preflight.ray_available,
+                        )
+                        _status_line(
+                            "Code dir",
+                            preflight.detected_code_dir or "use auto-detect",
+                            ok=preflight.detected_code_dir is not None,
+                        )
+                        _status_line(
+                            "Worker venv",
+                            preflight.venv_python or "not set",
+                            ok=bool(preflight.venv_python),
+                        )
+
+            ui.element("div").classes("sheet-divider")
+
+            with ui.row().classes("w-full items-center justify-end"):
+                submit = (
+                    ui.button("Transcribe", color=None, on_click=lambda: _submit())
+                    .props("unelevated no-caps")
+                    .classes("btn btn-primary w-full sm:w-auto")
+                )
+                if not preflight.can_submit:
+                    submit.disable()
+                    submit.tooltip(
+                        "S3 must be configured and ray must be installed before submitting."
+                    )
 
         with ui.element("details").classes("collapse collapse-arrow w-full"):
             with ui.element("summary").classes(
-                "collapse-title py-2 pl-0 text-sm font-medium muted"
+                "collapse-title px-0 py-2 text-sm font-medium muted"
             ):
                 ui.label("Open local results")
             with ui.element("div").classes("collapse-content px-0"):

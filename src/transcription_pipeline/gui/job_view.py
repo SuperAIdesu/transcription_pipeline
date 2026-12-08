@@ -30,7 +30,7 @@ def _format_value(value: Any) -> str:
 
 async def _confirm_abandon_remote(record: JobRecord) -> str:
     """Ask what to do with remote artifacts before dropping the job handle."""
-    with ui.dialog() as dialog, ui.card().classes("app-card p-6 max-w-lg"):
+    with ui.dialog() as dialog, ui.card().classes("sheet p-6 max-w-lg"):
         ui.label("Remote artifacts are still present").classes("text-lg font-semibold")
         ui.label(
             "This job still has S3 or cluster scratch files. Starting a new job "
@@ -49,7 +49,7 @@ async def _confirm_abandon_remote(record: JobRecord) -> str:
                 on_click=lambda: dialog.submit("keep"),
             ).props("flat no-caps").classes("btn btn-warning")
             ui.button(
-                "Cleanup and start",
+                "Clean up and start",
                 color=None,
                 on_click=lambda: dialog.submit("cleanup"),
             ).props("unelevated no-caps").classes("btn btn-primary")
@@ -62,10 +62,14 @@ async def _confirm_abandon_remote(record: JobRecord) -> str:
 @contextmanager
 def _daisy_collapse(title: str, *, classes: str = ""):
     """A daisyUI collapse built on native details/summary elements."""
-    with ui.element("details").classes(f"collapse collapse-arrow bg-transparent {classes}"):
-        with ui.element("summary").classes("collapse-title text-sm font-semibold"):
-            ui.label(title).classes("text-sm font-semibold")
-        with ui.element("div").classes("collapse-content"):
+    with ui.element("details").classes(
+        f"collapse collapse-arrow bg-transparent w-full {classes}"
+    ):
+        with ui.element("summary").classes(
+            "collapse-title px-0 py-2 text-sm font-semibold"
+        ):
+            ui.label(title)
+        with ui.element("div").classes("collapse-content px-0"):
             yield
 
 
@@ -98,20 +102,22 @@ class JobView:
         ui.timer(1.0, self.tick)
 
     def _build_header(self) -> None:
-        with ui.element("section").classes("app-card p-5 w-full"):
+        with ui.element("section").classes("w-full flex flex-col gap-2"):
             with ui.row().classes("w-full items-start justify-between gap-4"):
                 with ui.column().classes("gap-1 min-w-0"):
                     with ui.row().classes("items-center gap-2 flex-wrap"):
-                        self.status_badge = ui.label("").classes("badge")
+                        self.status_badge = ui.label("").classes("badge badge-sm")
                         self.job_id_label = ui.label("").classes("mono text-xs muted")
                     self.input_label = ui.label("").classes(
-                        "text-xl font-semibold break-all"
+                        "text-xl font-semibold tracking-tight break-all"
                     )
-                    self.paths_label = ui.label("").classes("text-xs muted break-all")
+                    self.paths_label = ui.label("").classes(
+                        "mono text-xs muted break-all whitespace-pre-line"
+                    )
                 with ui.column().classes("items-end gap-1 shrink-0"):
                     self.elapsed_label = ui.label("").classes("mono text-sm")
                     self.updated_label = ui.label("").classes("text-xs muted")
-            self.banner_container = ui.column().classes("w-full gap-2 mt-2")
+            self.banner_container = ui.column().classes("w-full gap-2")
 
     def _build_actions(self) -> None:
         with ui.element("div").classes(
@@ -169,8 +175,7 @@ class JobView:
             )
 
     def _build_steps(self) -> None:
-        with ui.element("section").classes("app-card p-4 w-full"):
-            ui.label("Pipeline progress").classes("text-sm font-semibold")
+        with ui.element("section").classes("w-full pt-1"):
             self.step_items: list[ui.element] = []
             # Two step lists: daisyUI does not switch `steps` direction
             # responsively on its own, so the vertical list shows below md and
@@ -182,14 +187,14 @@ class JobView:
                 self._build_steps_list("steps steps-horizontal w-full")
 
     def _build_steps_list(self, classes: str) -> None:
-        with ui.element("ul").classes(f"{classes} mt-2"):
+        with ui.element("ul").classes(classes):
             for name in STAGES:
                 with ui.element("li").classes("step") as item:
                     ui.label(name).classes("text-xs")
                     self.step_items.append(item)
 
     def _build_tabs(self) -> None:
-        with ui.tabs().classes("tabs tabs-box w-full") as tabs:
+        with ui.tabs().classes("tabs tabs-line w-full") as tabs:
             ui.tab("transcript", label="Transcript", icon="subject").classes("tab")
             ui.tab("logs", label="Logs", icon="terminal").classes("tab")
             ui.tab("details", label="Details", icon="info").classes("tab")
@@ -204,7 +209,7 @@ class JobView:
                 self._build_details()
 
     def _build_logs(self) -> None:
-        with ui.element("section").classes("app-card p-4 w-full"):
+        with ui.element("section").classes("w-full flex flex-col gap-2"):
             with ui.row().classes("w-full items-center justify-between gap-2"):
                 with ui.column().classes("gap-0"):
                     ui.label("Job logs").classes("text-sm font-semibold")
@@ -215,14 +220,13 @@ class JobView:
                     icon="download",
                     on_click=self._download_logs,
                 ).props("flat no-caps").classes("btn btn-ghost btn-sm")
-            self.log_view = ui.log(max_lines=800).classes("w-full mt-2")
+            self.log_view = ui.log(max_lines=800).classes("w-full")
 
     def _build_details(self) -> None:
         record = self.record
-        with ui.element("section").classes("app-card p-4 w-full"):
-            ui.label("Job details").classes("text-sm font-semibold")
+        with ui.element("section").classes("w-full flex flex-col gap-4"):
             with ui.element("div").classes(
-                "grid grid-cols-1 md:grid-cols-2 gap-x-8 mt-2 w-full"
+                "grid grid-cols-1 md:grid-cols-2 gap-x-8 w-full"
             ):
                 self._detail_row("Job ID", record.job_id or "—")
                 self._detail_row("Mode", record.mode)
@@ -246,12 +250,14 @@ class JobView:
                         else "—"
                     ),
                 )
-            with ui.row().classes("w-full items-center gap-2 mt-3"):
-                ui.label("Artifacts").classes("text-sm font-semibold")
-            self.artifacts_container = ui.column().classes("w-full gap-1")
+            with ui.element("div").classes(
+                "w-full flex flex-col gap-1 pt-1 border-t border-base-300"
+            ):
+                ui.label("Artifacts").classes("text-xs muted")
+                self.artifacts_container = ui.column().classes("w-full gap-1")
             with _daisy_collapse(
                 "Request configuration",
-                classes="mt-3 border-t border-base-200",
+                classes="border-t border-base-300",
             ):
                 config = record.request or {}
                 if config:
@@ -272,10 +278,10 @@ class JobView:
 
     def _detail_row(self, label: str, value: str) -> ui.label:
         with ui.row().classes(
-            "w-full items-start gap-3 py-1 border-b border-base-200"
+            "w-full items-start gap-3 py-1.5 border-b border-base-300"
         ):
             ui.label(label).classes("text-xs muted w-36 shrink-0 pt-0.5")
-            value_label = ui.label(value).classes("text-sm break-all")
+            value_label = ui.label(value).classes("mono text-sm break-all")
         return value_label
 
     def tick(self) -> None:
@@ -310,7 +316,7 @@ class JobView:
             parts.append(f"Local: {record.output_dir}")
         if record.remote_job_dir:
             parts.append(f"Remote: {record.remote_job_dir}")
-        self.paths_label.set_text(" · ".join(parts) or "—")
+        self.paths_label.set_text("\n".join(parts) or "—")
         self._update_banner()
         self._update_steps()
         self._update_actions()
@@ -368,7 +374,7 @@ class JobView:
             self._last_logs = logs
             self.log_view.clear()
             self.log_view.push(logs or "(waiting for logs…)")
-        self.log_status.set_text(f"{status_label(record.status)} · {record.stage}")
+        self.log_status.set_text(f"{status_label(record.status)}, {record.stage}")
 
     def _update_details(self) -> None:
         record = self.record
