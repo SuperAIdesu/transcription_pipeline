@@ -11,40 +11,13 @@ FONTS_CSS = (
     "&family=Fragment+Mono"
     "&display=swap"
 )
-THEME = "corporate"
+THEME = "pastel"
 
-# Design tokens — the "engineer's desk" plan:
-#   desk #ECEDE8 · sheet #FCFCFA · ink #1B1C1F · hairline #DCDCD5 · rec #C22F1E
-# Speaker inks live in transcript_view.py (SPEAKER_INKS); the semantic colors
-# below are drawn from the same family so alerts and lanes feel like one system.
+# The palette comes from daisyUI's built-in "pastel" theme. The CSS below only
+# carries layout and a few instrument-panel motifs; colors are semantic
+# daisyUI tokens so components keep their default themed appearance.
+# Speaker inks live in transcript_view.py (SPEAKER_INKS).
 _CUSTOM_CSS = """
-/* ---- theme: instrument overrides on the loaded daisyUI theme ---- */
-[data-theme="corporate"] {
-    --color-base-100: #FCFCFA;
-    --color-base-200: #ECEDE8;
-    --color-base-300: #DCDCD5;
-    --color-base-content: #1B1C1F;
-    --color-primary: #1B1C1F;
-    --color-primary-content: #FCFCFA;
-    --color-secondary: #0C4A6E;
-    --color-secondary-content: #FCFCFA;
-    --color-accent: #0F766E;
-    --color-accent-content: #FCFCFA;
-    --color-neutral: #1B1C1F;
-    --color-neutral-content: #FCFCFA;
-    --color-info: #0C4A6E;
-    --color-info-content: #FCFCFA;
-    --color-success: #0F766E;
-    --color-success-content: #FCFCFA;
-    --color-warning: #9A3412;
-    --color-warning-content: #FCFCFA;
-    --color-error: #B3261E;
-    --color-error-content: #FCFCFA;
-    --radius-selector: 0.5rem;
-    --radius-field: 0.375rem;
-    --radius-box: 0.5rem;
-    --rec: #C22F1E;
-}
 html, body {
     min-height: 100%;
 }
@@ -113,9 +86,9 @@ body {
 .eq--static span:nth-child(3) { height: 100%; }
 .eq--static span:nth-child(4) { height: 55%; }
 .eq--static span:nth-child(5) { height: 85%; }
-/* the animated variant is the live signal: recording crimson */
+/* the animated variant is the live signal */
 .eq:not(.eq--static) {
-    color: var(--rec);
+    color: var(--color-error-content);
 }
 @keyframes eq-bounce {
     0%, 100% { height: 22%; }
@@ -206,8 +179,8 @@ body {
 }
 .dropzone:hover,
 .dropzone-drag {
-    border-color: var(--rec);
-    background-color: color-mix(in oklch, var(--rec) 5%, transparent);
+    border-color: var(--color-primary-content);
+    background-color: color-mix(in oklch, var(--color-primary-content) 5%, transparent);
 }
 .q-uploader.dropzone {
     width: 100%;
@@ -238,7 +211,7 @@ body {
     cursor: pointer;
 }
 .q-uploader.dropzone .q-uploader__input:focus-visible {
-    outline: 2px solid var(--rec);
+    outline: 2px solid var(--color-primary-content);
     outline-offset: -2px;
 }
 .q-uploader.dropzone .q-uploader__list {
@@ -251,8 +224,8 @@ body {
     background: transparent;
 }
 .q-uploader.dropzone.q-uploader--dnd {
-    border-color: var(--rec);
-    background-color: color-mix(in oklch, var(--rec) 5%, transparent);
+    border-color: var(--color-primary-content);
+    background-color: color-mix(in oklch, var(--color-primary-content) 5%, transparent);
 }
 .file-chip {
     display: flex;
@@ -278,7 +251,7 @@ body {
 }
 .link-quiet:focus-visible,
 .btn:focus-visible {
-    outline: 2px solid var(--rec);
+    outline: 2px solid var(--color-primary-content);
     outline-offset: 2px;
 }
 .empty-state {
@@ -299,13 +272,26 @@ body {
     border-color: color-mix(in oklch, var(--color-base-content) 22%, transparent);
 }
 .q-field--outlined.q-field--focused .q-field__control:after {
-    border-color: var(--rec);
+    border-color: var(--color-primary-content);
 }
 .q-btn.btn {
     text-transform: none;
     letter-spacing: normal;
     min-height: 0;
     font-family: "Archivo", system-ui, sans-serif;
+}
+/* daisyUI's disabled buttons are nearly transparent, which makes the read-only
+   submit action disappear on the sheet. Keep the variant colour and mute it
+   with opacity instead. */
+.q-btn.btn:is(:disabled, [disabled], .btn-disabled):not(
+    .btn-ghost, .btn-outline, .btn-link, .btn-dash
+) {
+    background-color: var(--btn-color, var(--color-base-200));
+    color: var(--btn-fg, var(--color-base-content));
+    border-color: color-mix(
+        in oklab, var(--btn-color, var(--color-base-200)), #000 5%
+    );
+    opacity: 0.6;
 }
 /* Quasar never sets daisyUI's tab state classes; mirror the active look */
 .tabs-line .q-tab.q-tab--active {

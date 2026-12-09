@@ -108,7 +108,7 @@ def _build_placeholder(record: JobRecord, on_fetch: Callable[[], Any]) -> None:
                     color=None,
                     icon="download",
                     on_click=on_fetch,
-                ).props("unelevated no-caps").classes("btn btn-primary mt-3")
+                ).props("unelevated no-caps").classes("btn btn-neutral mt-3")
         return
 
     if record.normalized_status in {"FAILED", "STOPPED"}:
@@ -401,6 +401,6 @@ def _download_control(
             confirm_button = (
                 ui.button("Download selected", color=None, on_click=_download)
                 .props("unelevated no-caps")
-                .classes("btn btn-primary btn-xs")
+                .classes("btn btn-neutral btn-xs")
                 .disable()
             )

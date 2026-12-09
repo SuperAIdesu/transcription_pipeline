@@ -52,7 +52,7 @@ async def _confirm_abandon_remote(record: JobRecord) -> str:
                 "Clean up and start",
                 color=None,
                 on_click=lambda: dialog.submit("cleanup"),
-            ).props("unelevated no-caps").classes("btn btn-primary")
+            ).props("unelevated no-caps").classes("btn btn-neutral")
     try:
         return str(await dialog or "cancel")
     finally:
@@ -141,7 +141,7 @@ class JobView:
                     on_click=self._fetch,
                 )
                 .props("unelevated no-caps")
-                .classes("btn btn-primary")
+                .classes("btn btn-neutral")
             )
             self.cleanup_button = (
                 ui.button(

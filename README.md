@@ -304,9 +304,9 @@ Workflow:
 
 1. Drop in an audio file (staged through S3 automatically) or enter a path that
    exists on the cluster's shared filesystem.
-2. Optionally set the language and hotwords. Advanced options (speaker count,
-   output directory, formats, alignment) and connection settings are collapsed
-   by default.
+2. Optionally set the language and hotwords. Advanced options (start offset,
+   duration, speaker number hint, output directory, formats, alignment) and
+   connection settings are collapsed by default.
 3. Submit and follow preparation, diarization, chunking, ASR, upload, and
    download stages from the live logs.
 4. On success the artifacts are downloaded to the local output directory and

@@ -28,6 +28,12 @@ LANGUAGES = sorted({value for value in LANGUAGE_ALIASES.values()})
 ACCEPT_AUDIO = 'audio/*,.mp3,.wav,.m4a,.flac'
 
 
+def _float_or_none(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    return float(value)
+
+
 def _int_or_none(value: Any) -> int | None:
     if value is None or value == "":
         return None
@@ -260,13 +266,50 @@ def build_new_job_form(
                     with ui.element("div").classes(
                         "grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2"
                     ):
+                        start = (
+                            ui.number(
+                                "Start (seconds)",
+                                value=None,
+                                min=0,
+                                step=0.1,
+                                format="%.2f",
+                            )
+                            .props("outlined dense clearable")
+                            .classes("w-full")
+                        )
+                        start.tooltip(
+                            "Skip the beginning of the file. Leave blank to start "
+                            "at 0."
+                        )
+                        duration = (
+                            ui.number(
+                                "Duration (seconds)",
+                                value=None,
+                                min=0.1,
+                                step=0.1,
+                                format="%.2f",
+                            )
+                            .props("outlined dense clearable")
+                            .classes("w-full")
+                        )
+                        duration.tooltip(
+                            "Transcribe only this many seconds from the start "
+                            "offset. Leave blank for the whole file."
+                        )
                         num_speakers = (
-                            ui.number("Exact speaker count", value=None, step=1, min=1)
-                            .props("outlined dense")
+                            ui.number(
+                                "Speaker number hint",
+                                value=None,
+                                step=1,
+                                min=1,
+                                precision=0,
+                            )
+                            .props("outlined dense clearable")
                             .classes("w-full")
                         )
                         num_speakers.tooltip(
-                            "Leave blank unless the number of speakers is known."
+                            "Optional. Helps diarization when the number of "
+                            "speakers is known."
                         )
                         output_dir = (
                             ui.input(
@@ -371,7 +414,7 @@ def build_new_job_form(
                 submit = (
                     ui.button("Transcribe", color=None, on_click=lambda: _submit())
                     .props("unelevated no-caps")
-                    .classes("btn btn-primary w-full sm:w-auto")
+                    .classes("btn btn-neutral w-full sm:w-auto")
                 )
                 if not preflight.can_submit:
                     submit.disable()
@@ -411,6 +454,8 @@ def build_new_job_form(
                 if not language.value or language.value == "Auto"
                 else str(language.value)
             ),
+            start=_float_or_none(start.value),
+            duration=_float_or_none(duration.value),
             num_speakers=_int_or_none(num_speakers.value),
             hotwords=parse_hotwords([str(hotwords.value or "")]),
             formats=tuple(fmt for fmt, check in format_checks.items() if check.value),
