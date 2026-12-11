@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +72,9 @@ class TranscriptionRequest:
 
     The client fills in ``job_id`` and ``job_dir`` when it submits the job.
     The request is serialized to JSON and passed to the Ray job entrypoint;
-    it must never contain the Hugging Face or S3 secrets.
+    it must never contain the Hugging Face or S3 secrets. Presigned URLs are
+    scoped capabilities rather than credentials, and are kept out of the
+    public config written into transcripts and manifests.
     """
 
     input_path: str
@@ -80,9 +82,14 @@ class TranscriptionRequest:
     job_dir: str = ""
     keep_remote: bool = False
     input_s3_key: str | None = None
+    input_s3_url: str | None = None
     input_name: str | None = None
     input_sha256: str | None = None
     input_size: int | None = None
+    output_s3_urls: dict[str, str] = field(default_factory=dict)
+    s3_bucket: str | None = None
+    s3_prefix: str | None = None
+    s3_verify_tls: bool = True
     start: float | None = None
     duration: float | None = None
     diarization_model: str = "pyannote/speaker-diarization-community-1"
@@ -178,9 +185,17 @@ class TranscriptionRequest:
 
     def public_config(self) -> dict[str, Any]:
         data = self.to_dict()
-        data.pop("job_id", None)
-        data.pop("job_dir", None)
-        data.pop("keep_remote", None)
+        for key in (
+            "job_id",
+            "job_dir",
+            "keep_remote",
+            "input_s3_url",
+            "output_s3_urls",
+            "s3_bucket",
+            "s3_prefix",
+            "s3_verify_tls",
+        ):
+            data.pop(key, None)
         data["input_path"] = str(self.input_path)
         return data
 
@@ -205,4 +220,5 @@ class TranscriptionRequest:
         values = {key: value for key, value in data.items() if key in known}
         values["hotwords"] = tuple(values.get("hotwords", ()))
         values["formats"] = tuple(values.get("formats", OUTPUT_FORMATS))
+        values["output_s3_urls"] = dict(values.get("output_s3_urls") or {})
         return cls(**values)

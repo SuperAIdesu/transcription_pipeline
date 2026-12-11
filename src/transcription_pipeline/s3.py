@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import mimetypes
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,22 +11,33 @@ from typing import Any
 from dotenv import load_dotenv
 
 from .artifacts import utc_now
-
-
-def _sha256(path: Path) -> tuple[str, int]:
-    digest = hashlib.sha256()
-    size = 0
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-            size += len(block)
-    return digest.hexdigest(), size
+from .transfer import sha256_file
 
 
 def _as_bool(value: str | None, default: bool = True) -> bool:
     if value is None:
         return default
     return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+MAX_PRESIGN_TTL_S = 604800
+
+
+def _presign_ttl(value: str | None, default: int = 86400) -> int:
+    if value is None or not value.strip():
+        return default
+    try:
+        ttl = int(value)
+    except ValueError as error:
+        raise RuntimeError(
+            "TRANSCRIPTION_S3_PRESIGN_TTL must be an integer number of seconds"
+        ) from error
+    if not 1 <= ttl <= MAX_PRESIGN_TTL_S:
+        raise RuntimeError(
+            f"TRANSCRIPTION_S3_PRESIGN_TTL must be between 1 and "
+            f"{MAX_PRESIGN_TTL_S} seconds"
+        )
+    return ttl
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +50,7 @@ class S3Config:
     secret_access_key: str | None = None
     session_token: str | None = None
     verify: bool = True
+    presign_ttl: int = 86400
 
     @classmethod
     def from_env(cls) -> S3Config:
@@ -71,29 +83,8 @@ class S3Config:
             secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY") or None,
             session_token=os.getenv("AWS_SESSION_TOKEN") or None,
             verify=_as_bool(os.getenv("TRANSCRIPTION_S3_VERIFY"), True),
+            presign_ttl=_presign_ttl(os.getenv("TRANSCRIPTION_S3_PRESIGN_TTL")),
         )
-
-    def to_env(self) -> dict[str, str]:
-        """Return environment variables that reproduce this config elsewhere.
-
-        Ray jobs do not see the client's ``.env``, so the resolved values are
-        forwarded through ``runtime_env.env_vars`` when a job is submitted.
-        """
-        env = {
-            "TRANSCRIPTION_S3_BUCKET": self.bucket,
-            "TRANSCRIPTION_S3_PREFIX": self.prefix,
-            "TRANSCRIPTION_S3_VERIFY": "true" if self.verify else "false",
-        }
-        for key, value in (
-            ("TRANSCRIPTION_S3_ENDPOINT_URL", self.endpoint_url),
-            ("AWS_DEFAULT_REGION", self.region),
-            ("AWS_ACCESS_KEY_ID", self.access_key_id),
-            ("AWS_SECRET_ACCESS_KEY", self.secret_access_key),
-            ("AWS_SESSION_TOKEN", self.session_token),
-        ):
-            if value:
-                env[key] = value
-        return env
 
 
 class S3ArtifactStore:
@@ -120,6 +111,7 @@ class S3ArtifactStore:
         if self._client_instance is None:
             try:
                 import boto3
+                from botocore.config import Config
             except ImportError as error:  # pragma: no cover - dependency check
                 raise RuntimeError(
                     "boto3 is required for S3 artifact transfer. "
@@ -133,20 +125,76 @@ class S3ArtifactStore:
                 aws_secret_access_key=self.config.secret_access_key,
                 aws_session_token=self.config.session_token,
                 verify=self.config.verify,
+                # With a custom endpoint and us-east-1, boto3 falls back to
+                # SigV2 presigning unless v4 is requested explicitly.
+                config=Config(signature_version="s3v4"),
             )
         return self._client_instance
 
     def job_prefix(self, job_id: str) -> str:
-        return f"{self.config.prefix}/jobs/{job_id}"
+        prefix = self.config.prefix.strip("/")
+        return f"{prefix}/jobs/{job_id}" if prefix else f"jobs/{job_id}"
 
     def key_for(self, job_id: str, relative_path: str) -> str:
         return f"{self.job_prefix(job_id)}/{relative_path.lstrip('/')}"
+
+    def presign_get(self, key: str, *, expires_in: int | None = None) -> str:
+        """Create a short-lived read URL for one object."""
+        return self.client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": self.config.bucket, "Key": key},
+            ExpiresIn=expires_in or self.config.presign_ttl,
+        )
+
+    def presign_put(
+        self,
+        key: str,
+        *,
+        expires_in: int | None = None,
+        if_none_match: bool = False,
+    ) -> str:
+        """Create a short-lived upload URL for one object.
+
+        ``if_none_match`` makes the upload create-once, so a leaked URL cannot
+        silently replace an artifact after the job has written it.
+        """
+        params: dict[str, Any] = {
+            "Bucket": self.config.bucket,
+            "Key": key,
+        }
+        if if_none_match:
+            params["IfNoneMatch"] = "*"
+        return self.client.generate_presigned_url(
+            "put_object",
+            Params=params,
+            ExpiresIn=expires_in or self.config.presign_ttl,
+        )
+
+    def presign_uploads(
+        self,
+        job_id: str,
+        relative_paths: Iterable[str],
+        *,
+        expires_in: int | None = None,
+    ) -> dict[str, str]:
+        """Presign every artifact key the cluster job may write."""
+        paths = set(relative_paths)
+        paths.add("_artifacts.json")
+        ttl = expires_in or self.config.presign_ttl
+        return {
+            relative: self.presign_put(
+                self.key_for(job_id, relative),
+                expires_in=ttl,
+                if_none_match=relative == "_artifacts.json",
+            )
+            for relative in sorted(paths)
+        }
 
     def upload_input(self, job_id: str, path: Path) -> dict[str, Any]:
         path = path.expanduser().resolve()
         filename = path.name or "input"
         key = self.key_for(job_id, f"input/{filename}")
-        sha256, size = _sha256(path)
+        sha256, size = sha256_file(path)
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         self.client.upload_file(
             str(path),
@@ -180,7 +228,7 @@ class S3ArtifactStore:
                 continue
             relative = path.relative_to(run_dir).as_posix()
             key = self.key_for(job_id, relative)
-            sha256, size = _sha256(path)
+            sha256, size = sha256_file(path)
             content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
             self.client.upload_file(
                 str(path),
@@ -248,7 +296,7 @@ class S3ArtifactStore:
                 str(destination),
             )
             if verify:
-                sha256, size = _sha256(destination)
+                sha256, size = sha256_file(destination)
                 if sha256 != artifact["sha256"] or size != artifact["size"]:
                     destination.unlink(missing_ok=True)
                     raise RuntimeError(

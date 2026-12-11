@@ -3,6 +3,9 @@ from __future__ import annotations
 import io
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
+
+import pytest
 
 from transcription_pipeline.s3 import S3ArtifactStore, S3Config
 
@@ -19,6 +22,27 @@ class _Paginator:
 class FakeS3:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
+        self.presigned: list[dict[str, Any]] = []
+
+    def generate_presigned_url(
+        self,
+        client_method: str,
+        *,
+        Params: dict[str, Any],
+        ExpiresIn: int,
+    ) -> str:
+        self.presigned.append(
+            {
+                "method": client_method,
+                "params": dict(Params),
+                "expires_in": ExpiresIn,
+            }
+        )
+        suffix = "&if-none-match=*" if Params.get("IfNoneMatch") else ""
+        return (
+            f"https://s3.example.test/{Params['Bucket']}/{Params['Key']}"
+            f"?expires={ExpiresIn}{suffix}"
+        )
 
     def upload_file(self, filename: str, bucket: str, key: str, ExtraArgs=None) -> None:
         self.objects[key] = Path(filename).read_bytes()
@@ -107,3 +131,64 @@ def test_download_verifies_checksum(tmp_path: Path) -> None:
         assert "Checksum mismatch" in str(error)
     else:  # pragma: no cover
         raise AssertionError("checksum mismatch was not detected")
+
+
+def test_presigns_input_and_output_objects() -> None:
+    store = S3ArtifactStore(
+        S3Config(bucket="test-bucket", prefix="transcription", presign_ttl=900)
+    )
+    fake = FakeS3()
+    store._client_instance = fake
+
+    input_url = store.presign_get("transcription/jobs/job-1/input/meeting.mp3")
+    assert input_url.startswith(
+        "https://s3.example.test/test-bucket/transcription/jobs/job-1/input/"
+    )
+    assert "expires=900" in input_url
+    assert fake.presigned[-1]["method"] == "get_object"
+    assert fake.presigned[-1]["params"] == {
+        "Bucket": "test-bucket",
+        "Key": "transcription/jobs/job-1/input/meeting.mp3",
+    }
+
+    urls = store.presign_uploads("job-1", {"transcript.json", "manifest.json"})
+    assert set(urls) == {"transcript.json", "manifest.json", "_artifacts.json"}
+    assert all("expires=900" in url for url in urls.values())
+
+    by_key = {
+        call["params"]["Key"]: call for call in fake.presigned if call["method"] == "put_object"
+    }
+    assert by_key["transcription/jobs/job-1/_artifacts.json"]["params"][
+        "IfNoneMatch"
+    ] == "*"
+    assert "IfNoneMatch" not in by_key[
+        "transcription/jobs/job-1/transcript.json"
+    ]["params"]
+
+
+def test_presign_ttl_is_read_from_env(monkeypatch) -> None:
+    monkeypatch.setenv("TRANSCRIPTION_S3_BUCKET", "bucket")
+    monkeypatch.setenv("TRANSCRIPTION_S3_PRESIGN_TTL", "120")
+    assert S3Config.from_env().presign_ttl == 120
+
+    monkeypatch.setenv("TRANSCRIPTION_S3_PRESIGN_TTL", "9999999")
+    with pytest.raises(RuntimeError, match="TRANSCRIPTION_S3_PRESIGN_TTL"):
+        S3Config.from_env()
+
+
+def test_presigning_forces_sigv4_in_us_east_1() -> None:
+    store = S3ArtifactStore(
+        S3Config(
+            bucket="bucket",
+            endpoint_url="https://example.r2.cloudflarestorage.com",
+            region="us-east-1",
+            access_key_id="access",
+            secret_access_key="secret",
+        )
+    )
+
+    url = store.presign_put("bucket/key", if_none_match=True)
+    query = unquote(urlsplit(url).query)
+
+    assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in query
+    assert "if-none-match" in query

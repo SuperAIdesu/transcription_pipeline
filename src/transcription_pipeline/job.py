@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import math
+import mimetypes
 import shutil
 import sys
 from dataclasses import replace
@@ -16,9 +17,9 @@ from .artifacts import utc_now, write_json, write_jsonl
 from .assembly import assemble
 from .config import SCHEMA_VERSION, TranscriptionRequest, normalize_language
 from .models import Chunk, ChunkResult, SpeakerTurn, Transcript, Word
-from .s3 import S3ArtifactStore
 from .stages.vllm import ASRAlignerActor
 from .tasks import chunk_audio, diarize, prepare_audio
+from .transfer import put_bytes, put_file, sha256_file
 from .writers import write_rttm, write_srt, write_txt, write_vtt
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,75 @@ def _write_outputs(
         )
 
 
+def upload_artifacts(request: TranscriptionRequest, run_dir: Path) -> dict:
+    """Upload the run directory through the request's presigned PUT URLs."""
+    urls = dict(request.output_s3_urls)
+    if not urls:
+        raise RuntimeError("The job request has no presigned output URLs")
+    manifest_url = urls.pop("_artifacts.json", None)
+    if not manifest_url:
+        raise RuntimeError("The job request has no presigned manifest URL")
+
+    unexpected = sorted(
+        path.relative_to(run_dir).as_posix()
+        for path in run_dir.rglob("*")
+        if path.is_file() and path.relative_to(run_dir).as_posix() not in urls
+    )
+    if unexpected:
+        raise RuntimeError(
+            "No presigned output URL for artifact(s): " + ", ".join(unexpected)
+        )
+
+    prefix = (request.s3_prefix or "").strip("/")
+    job_prefix = f"{prefix}/jobs/{request.job_id}" if prefix else f"jobs/{request.job_id}"
+
+    run_root = run_dir.resolve()
+    artifacts: list[dict] = []
+    for relative in sorted(urls):
+        path = (run_dir / relative).resolve()
+        if not path.is_relative_to(run_root):
+            raise RuntimeError(
+                f"Refusing to upload an artifact outside the run directory: {relative}"
+            )
+        if not path.is_file():
+            continue
+        sha256, size = sha256_file(path)
+        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        put_file(
+            urls[relative],
+            path,
+            verify_tls=request.s3_verify_tls,
+            content_type=content_type,
+        )
+        artifacts.append(
+            {
+                "path": relative,
+                "key": f"{job_prefix}/{relative}",
+                "sha256": sha256,
+                "size": size,
+                "content_type": content_type,
+            }
+        )
+
+    manifest = {
+        "job_id": request.job_id,
+        "bucket": request.s3_bucket or "",
+        "prefix": job_prefix,
+        "uploaded_at": utc_now(),
+        "artifacts": artifacts,
+    }
+    body = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
+    put_bytes(
+        manifest_url,
+        body,
+        verify_tls=request.s3_verify_tls,
+        content_type="application/json",
+        if_none_match=True,
+    )
+    logger.info("Uploaded %d artifacts through presigned URLs", len(artifacts))
+    return manifest
+
+
 def run(request: TranscriptionRequest) -> dict:
     """Run one transcription job on the cluster and upload its artifacts."""
     job_dir = Path(request.job_dir)
@@ -149,6 +219,11 @@ def run(request: TranscriptionRequest) -> dict:
     if job_dir.name != request.job_id or job_dir.parent.name != "jobs":
         raise ValueError(
             "job_dir must use the <remote-root>/jobs/<job_id> layout"
+        )
+    if "_artifacts.json" not in request.output_s3_urls:
+        raise ValueError(
+            "job request is missing presigned output URLs; submit it with "
+            "RayTranscriptionClient"
         )
 
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -176,9 +251,10 @@ def run(request: TranscriptionRequest) -> dict:
                 str(work_dir),
                 request.start,
                 request.duration,
-                input_s3_key=request.input_s3_key,
+                input_url=request.input_s3_url,
                 input_name=request.input_name,
                 expected_sha256=request.input_sha256,
+                verify_tls=request.s3_verify_tls,
             )
         )
         duration = float(prepared["duration"])
@@ -279,9 +355,7 @@ def run(request: TranscriptionRequest) -> dict:
         }
         write_json(run_dir / "manifest.json", manifest)
 
-        logger.info("Uploading %d artifacts to S3", len(list(run_dir.rglob("*"))))
-        store = S3ArtifactStore.from_env()
-        upload = store.upload_run(request.job_id, run_dir)
+        upload = upload_artifacts(request, run_dir)
 
         job_record.update(
             {

@@ -126,6 +126,9 @@ class JobHandle:
 class RayTranscriptionClient:
     """Submit one-file transcription jobs to a remote Ray cluster.
 
+    S3 credentials stay in this process. Jobs receive only short-lived
+    presigned URLs for the staged input and the artifact keys they may write.
+
     Example::
 
         client = RayTranscriptionClient("http://localhost:8265")
@@ -178,7 +181,6 @@ class RayTranscriptionClient:
         runtime_env: dict[str, Any] | None = None,
         *,
         include_hf_token: bool = True,
-        include_s3_config: bool = True,
     ) -> dict[str, Any] | None:
         env = dict(self.runtime_env)
         if self.code_dir is not None:
@@ -188,12 +190,6 @@ class RayTranscriptionClient:
             env_vars = dict(env.get("env_vars", {}))
             env_vars.setdefault("PYTHONPYCACHEPREFIX", "/tmp/pycache")
             env_vars.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-            env["env_vars"] = env_vars
-        s3_config = getattr(self.s3, "config", None)
-        if include_s3_config and s3_config is not None:
-            env_vars = dict(env.get("env_vars", {}))
-            for key, value in s3_config.to_env().items():
-                env_vars.setdefault(key, value)
             env["env_vars"] = env_vars
         if include_hf_token and self.hf_token:
             env_vars = dict(env.get("env_vars", {}))
@@ -236,19 +232,44 @@ class RayTranscriptionClient:
         # A path that exists on this machine is a local upload. Otherwise it is
         # assumed to be a cluster-side path visible under the shared filesystem.
         local_input = Path(submitted.input_path).expanduser()
-        if local_input.exists():
-            if not local_input.is_file():
-                raise ValueError(f"Input path is not a file: {local_input}")
-            logger.info("Staging local input %s to S3", local_input)
-            uploaded = self.s3.upload_input(job_id, local_input)
-            submitted = replace(
-                submitted,
-                input_path=str(local_input.resolve()),
-                input_s3_key=uploaded["key"],
-                input_name=uploaded["filename"],
-                input_sha256=uploaded["sha256"],
-                input_size=uploaded["size"],
+        staged_input = False
+        try:
+            if local_input.exists():
+                if not local_input.is_file():
+                    raise ValueError(f"Input path is not a file: {local_input}")
+                logger.info("Staging local input %s to S3", local_input)
+                uploaded = self.s3.upload_input(job_id, local_input)
+                staged_input = True
+                submitted = replace(
+                    submitted,
+                    input_path=str(local_input.resolve()),
+                    input_s3_key=uploaded["key"],
+                    input_s3_url=self.s3.presign_get(uploaded["key"]),
+                    input_name=uploaded["filename"],
+                    input_sha256=uploaded["sha256"],
+                    input_size=uploaded["size"],
+                )
+            output_urls = self.s3.presign_uploads(
+                job_id,
+                default_download_artifacts(),
             )
+        except Exception:
+            if staged_input:
+                try:
+                    self.s3.delete_job(job_id)
+                except Exception:
+                    logger.exception(
+                        "Could not clean up staged input after presign failure"
+                    )
+            raise
+
+        submitted = replace(
+            submitted,
+            output_s3_urls=output_urls,
+            s3_bucket=self.s3.config.bucket,
+            s3_prefix=self.s3.config.prefix,
+            s3_verify_tls=self.s3.config.verify,
+        )
 
         payload = base64.b64encode(
             json.dumps(submitted.to_dict(), ensure_ascii=False).encode("utf-8")
@@ -301,10 +322,7 @@ class RayTranscriptionClient:
         self.job_client.submit_job(
             entrypoint=entrypoint,
             submission_id=submission_id,
-            runtime_env=self._runtime_env(
-                include_hf_token=False,
-                include_s3_config=False,
-            ),
+            runtime_env=self._runtime_env(include_hf_token=False),
             metadata={"cleanup_for": job_id},
         )
         deadline = time.monotonic() + (timeout or self.cleanup_timeout)

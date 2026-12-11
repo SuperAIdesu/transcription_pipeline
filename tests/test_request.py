@@ -12,6 +12,12 @@ def test_request_round_trips_through_dict() -> None:
         hotwords=("Nvidia", "Blackwell"),
         formats=("json", "srt"),
         batch_size=4,
+        input_s3_url="https://s3.example.test/input?get",
+        output_s3_urls={
+            "transcript.json": "https://s3.example.test/transcript?put",
+        },
+        s3_bucket="bucket",
+        s3_prefix="transcription",
     )
     restored = TranscriptionRequest.from_dict(request.to_dict())
     assert restored == request
@@ -29,6 +35,23 @@ def test_request_public_config_omits_job_metadata() -> None:
     assert "job_dir" not in config
     assert "keep_remote" not in config
     assert config["input_path"] == "/data/meeting.mp3"
+
+
+def test_request_public_config_omits_presigned_urls() -> None:
+    request = TranscriptionRequest(
+        input_path="/data/meeting.mp3",
+        input_s3_url="https://s3.example.test/input?get",
+        output_s3_urls={
+            "transcript.json": "https://s3.example.test/transcript?put",
+        },
+        s3_bucket="bucket",
+        s3_prefix="transcription",
+    )
+    config = request.public_config()
+    assert "input_s3_url" not in config
+    assert "output_s3_urls" not in config
+    assert "s3_bucket" not in config
+    assert "s3_prefix" not in config
 
 
 def test_request_validates_worker_count_and_gpu_memory() -> None:

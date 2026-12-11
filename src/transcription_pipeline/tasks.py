@@ -9,28 +9,28 @@ from .artifacts import write_json, write_jsonl
 from .audio import canonicalize, probe_duration, source_sha256
 from .chunking import build_chunks
 from .models import DiarizationResult
+from .transfer import download_file
 
 
 def resolve_input_source(
     input_path: str,
     work_dir: str,
     *,
-    input_s3_key: str | None,
+    input_url: str | None,
     input_name: str | None,
     expected_sha256: str | None,
+    verify_tls: bool = True,
 ) -> Path:
     """Return a locally readable input path.
 
     Local client files are staged under the job's S3 prefix and downloaded
-    here. Cluster-side paths are returned unchanged.
+    through a presigned URL here. Cluster-side paths are returned unchanged.
     """
     source = Path(input_path)
-    if input_s3_key:
-        from .s3 import S3ArtifactStore
-
+    if input_url:
         name = Path(input_name or source.name or "input").name
         target = Path(work_dir) / "input" / name
-        source = S3ArtifactStore.from_env().download_key(input_s3_key, target)
+        source = download_file(input_url, target, verify_tls=verify_tls)
     if expected_sha256:
         actual = source_sha256(source)
         if actual != expected_sha256:
@@ -48,16 +48,18 @@ def prepare_audio(
     start: float | None,
     duration: float | None,
     *,
-    input_s3_key: str | None = None,
+    input_url: str | None = None,
     input_name: str | None = None,
     expected_sha256: str | None = None,
+    verify_tls: bool = True,
 ) -> dict:
     source = resolve_input_source(
         input_path,
         work_dir,
-        input_s3_key=input_s3_key,
+        input_url=input_url,
         input_name=input_name,
         expected_sha256=expected_sha256,
+        verify_tls=verify_tls,
     )
     canonical = Path(work_dir) / "audio" / "16k_mono.wav"
     canonicalize(source, canonical, start=start, duration=duration)

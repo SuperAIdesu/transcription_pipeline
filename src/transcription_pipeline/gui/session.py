@@ -300,7 +300,10 @@ class JobSession:
         self.handle = handle
         record.job_id = handle.job_id
         record.remote_job_dir = handle.remote_job_dir
-        record.request = handle.request.to_dict()
+        record.request = {
+            "job_id": handle.job_id,
+            **handle.request.public_config(),
+        }
         record.status = "PENDING"
         record.stage = "Queued"
         record.touch()

@@ -14,7 +14,8 @@ The pipeline:
 4. Runs `Qwen/Qwen3-ASR-1.7B` + `Qwen/Qwen3-ForcedAligner-0.6B` together
    through the vLLM backend, mapped across up to four 1-GPU Ray workers.
 5. Assembles utterances and writes JSON, TXT, SRT, VTT, and RTTM outputs.
-6. Uploads the outputs to S3/MinIO and removes the cluster scratch directory.
+6. Uploads the outputs to S3/MinIO through presigned PUT URLs and removes the
+   cluster scratch directory.
 
 The CLI/client path is Ray-only and has no resume support. Each job handles
 one input file and starts from scratch.
@@ -30,7 +31,7 @@ Ray head
   ├─ GPU Ray task: diarization
   ├─ CPU Ray task: chunking
   ├─ Ray Data map_batches: ASR + alignment (up to 4 GPU actors)
-  └─ driver: assemble + write + upload to S3 + delete /data scratch
+  └─ driver: assemble + write + upload via presigned URLs + delete /data scratch
   │
   ▼
 S3/MinIO: transcription/jobs/<job_id>/...
@@ -40,7 +41,9 @@ local output directory
 ```
 
 `/data` is the cluster shared filesystem. It is **not** required on the machine
-running the Python client; artifacts come back through S3.
+running the Python client; artifacts come back through S3. S3 credentials stay
+on the client: the cluster job only receives short-lived, object-scoped
+presigned URLs.
 
 ## Cluster requirements
 
@@ -53,7 +56,7 @@ running the Python client; artifacts come back through S3.
 - `HF_TOKEN` in the local client environment (the client forwards it through
   Ray `runtime_env`)
 - A pre-populated Hugging Face cache, for example `HF_HOME=/data/hf_cache`
-- An S3 or MinIO bucket for artifacts
+- An S3 or MinIO bucket for artifacts; credentials are only needed on the client
 
 No system `ffmpeg` binary is needed. Audio decoding uses librosa/soundfile,
 with PyAV as the fallback for AAC/M4A/MP4; both ship their native libraries in
@@ -139,7 +142,10 @@ cp .env.example .env
 # fill in the S3 credentials and Ray address in .env
 ```
 
-The client and the cluster job read the same S3 environment variables:
+Only the local client reads the S3 credentials. The cluster job never receives
+them: the client uploads a local input and presigns a GET URL for it, then
+presigns PUT URLs for the artifact keys the job may write. The job downloads
+the input and uploads its outputs over plain HTTPS.
 
 ```text
 TRANSCRIPTION_S3_BUCKET=my-bucket
@@ -149,7 +155,18 @@ AWS_DEFAULT_REGION=us-east-1
 AWS_ACCESS_KEY_ID=...
 AWS_SECRET_ACCESS_KEY=...
 TRANSCRIPTION_S3_VERIFY=true                            # false for self-signed MinIO
+TRANSCRIPTION_S3_PRESIGN_TTL=86400                      # 1..604800 seconds
 ```
+
+The presign TTL must cover the whole job. Increase it for very long runs; the
+maximum supported by S3-compatible providers is normally seven days. The TTL
+applies to the input GET URL and every output PUT URL created at submit time.
+
+Presigned URLs are bearer capabilities. Anyone who can read Ray job metadata
+can use them until they expire, but they are scoped to one object and one
+operation, and the `_artifacts.json` manifest upload is create-once. S3
+credentials never leave the client. `TRANSCRIPTION_S3_VERIFY` controls TLS
+verification for those transfers and is not secret.
 
 Optional Ray/shared-FS settings:
 
@@ -159,32 +176,16 @@ TRANSCRIPTION_REMOTE_ROOT=/data/transcription
 TRANSCRIPTION_VENV_PYTHON=/data/venvs/transcription-2.56.1/bin/python
 ```
 
-`HF_TOKEN` and the S3 settings above are read from the local environment or
-`.env` by the client and sent to the Ray job through `runtime_env.env_vars`.
-The job has no access to the client's `.env`, so this forwarding is required
-for staged input downloads and artifact uploads. Values passed explicitly via
-`runtime_env` take precedence:
-
-```python
-client = RayTranscriptionClient(
-    runtime_env={
-        "env_vars": {
-            "TRANSCRIPTION_S3_BUCKET": "...",
-            "AWS_ACCESS_KEY_ID": "...",
-            "AWS_SECRET_ACCESS_KEY": "...",
-        }
-    }
-)
-```
-
-Secrets are never included in the serialized job request. Ray stores runtime
+`HF_TOKEN` is still read from the local environment or `.env` and forwarded to
+the Ray job through `runtime_env.env_vars`, because gated model downloads need
+it. It is never included in the serialized job request. Ray stores runtime
 environment values in job metadata, so treat the Ray dashboard/job API as a
 secret-bearing interface.
 
 ## CLI
 
 ```bash
-# Local file: uploaded to S3, then downloaded into the job's /data scratch
+# Local file: uploaded to S3; the job downloads it via a presigned URL
 transcription-pipeline ./meeting.mp3 \
   -o runs/meeting \
   --ray-address http://localhost:8265
@@ -220,9 +221,9 @@ Useful options:
 `input_path` may be either:
 
 - A path that exists on the client machine. The client uploads it to the job's
-  S3 prefix and the cluster job downloads it into
-  `/data/transcription/jobs/<job_id>/work/input/`. The staged object is removed
-  with the rest of the job prefix on cleanup.
+  S3 prefix and passes a short-lived presigned GET URL; the cluster job
+  downloads it into `/data/transcription/jobs/<job_id>/work/input/`. The staged
+  object is removed with the rest of the job prefix on cleanup.
 - A path that does not exist locally, interpreted as a cluster-side path on the
   shared filesystem, normally `/data/...`.
 
@@ -301,7 +302,8 @@ The GUI reads the same `.env` / environment variables as the client:
   `TRANSCRIPTION_REMOTE_ROOT`.
 - `TRANSCRIPTION_VENV_PYTHON` sets the shared `/data` worker venv.
 - `TRANSCRIPTION_CODE_DIR` can override the auto-detected `src/` directory.
-- S3 must be configured before the submit button is enabled.
+- S3 must be configured before the submit button is enabled. Credentials are
+  used only by the local client; the Ray job receives presigned URLs.
 - `HF_TOKEN` is forwarded to the Ray job but is never shown in the UI.
 
 Workflow:
@@ -350,8 +352,8 @@ Each job uses a unique cluster scratch directory:
   run/transcript.json / transcript.txt / transcript.srt / transcript.vtt
 ```
 
-The run artifacts are uploaded to S3 under the same job prefix, and a locally
-submitted input is staged under `input/`:
+The run artifacts are uploaded to S3 through presigned PUT URLs under the same
+job prefix, and a locally submitted input is staged under `input/`:
 
 ```text
 <TRANSCRIPTION_S3_PREFIX>/jobs/<job_id>/
@@ -364,11 +366,12 @@ submitted input is staged under `input/`:
   ...
 ```
 
-The successful job deletes its `/data/transcription/jobs/<job_id>` directory
-after the upload. The client then downloads the artifacts it needs, verifies
-each file against the SHA256 in `_artifacts.json`, and deletes the S3 objects
-unless `--keep-s3` / `delete_s3=False` is used. Deleting the S3 job prefix also
-removes the staged local input.
+The successful job writes `_artifacts.json` last and deletes its
+`/data/transcription/jobs/<job_id>` directory. The client then downloads the
+artifacts it needs with its own S3 credentials, verifies each file against the
+SHA256 in `_artifacts.json`, and deletes the S3 objects unless `--keep-s3` /
+`delete_s3=False` is used. Deleting the S3 job prefix also removes the staged
+local input.
 
 The canonical WAV and chunk WAVs are not uploaded to S3. The only other S3
 object is the original staged input, for locally submitted files. Use
@@ -404,5 +407,5 @@ uv run pytest
 ```
 
 The model-backed Ray path still needs a live-cluster smoke test; the unit tests
-cover request serialization, S3 transfer/checksums, output assembly, cleanup,
-and the combined ASR/alignment result conversion.
+cover request serialization, presigned transfers/checksums, output assembly,
+cleanup, and the combined ASR/alignment result conversion.
