@@ -76,8 +76,12 @@ ray job submit --address http://localhost:8265 \
   --working-dir src \
   -- python -m transcription_pipeline.setup_env \
        --dest /data/venvs/transcription-2.56.1 \
+       --wheelhouse /data/venvs/wheelhouse \
        --cache-dir /data/venvs/uv-cache
 ```
+
+The prebuilt Pascal vLLM wheel lives in the wheelhouse (see
+`scripts/build_vllm_pascal_wheel.sh`).
 
 The setup job runs on the head node, writes the venv to `/data`, and makes it
 readable by all workers. It creates the venv with `--system-site-packages` so
