@@ -229,10 +229,13 @@ class JobView:
                 "grid grid-cols-1 md:grid-cols-2 gap-x-8 w-full"
             ):
                 self._detail_row("Job ID", record.job_id or "—")
-                self._detail_row("Mode", record.mode)
+                self._detail_row("Backend", record.backend)
+                self._detail_row(
+                    "Mode", "loaded" if record.mode == "local" else "live"
+                )
                 self._details_status = self._detail_row("Status", "—")
                 self._details_fetched = self._detail_row("Results downloaded", "—")
-                self._details_cleaned = self._detail_row("Remote cleanup", "—")
+                self._details_cleaned = self._detail_row("Cleanup", "—")
                 self._detail_row("Input path", record.input_path)
                 self._detail_row("Local output", str(record.output_dir or "—"))
                 self._detail_row("Remote job dir", record.remote_job_dir or "—")
@@ -467,7 +470,12 @@ class JobView:
 
     async def _new_job(self) -> None:
         record = self.record
-        if record.mode == "remote" and record.is_terminal and not record.cleaned:
+        if (
+            record.mode == "remote"
+            and record.backend == "remote"
+            and record.is_terminal
+            and not record.cleaned
+        ):
             choice = await _confirm_abandon_remote(record)
             if choice == "cancel":
                 return

@@ -3,11 +3,19 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..models import Chunk, ChunkResult, Word
+
+if TYPE_CHECKING:
+    from ..asr import ASRBackend
+
+    # Structural assertion: QwenVLLMTranscribeAligner satisfies ASRBackend.
+    _asr_backend_type: type[ASRBackend]
 
 logger = logging.getLogger(__name__)
 
@@ -46,16 +54,26 @@ def _use_native_qwen3_asr() -> None:
     the implementation validated on Pascal, so re-register it using the
     same public ModelRegistry.register_model API that qwen-asr uses.
 
+    Official vLLM (CUDA or ROCm) registers Qwen3ASRForConditionalGeneration
+    natively, so when the fork-only module is absent this is a no-op.
+
     Must run before the first vLLM engine resolves the architecture:
     vLLM caches the architecture lookup per model config.
     """
     global _native_qwen3_asr_registered
     if _native_qwen3_asr_registered:
         return
+    try:
+        from vllm.model_executor.models.qwen3_asr import (
+            Qwen3ASRForConditionalGeneration,
+        )
+    except ImportError:
+        logger.debug(
+            "fork module not available; assuming official vLLM native "
+            "Qwen3-ASR registration"
+        )
+        return
     from vllm import ModelRegistry
-    from vllm.model_executor.models.qwen3_asr import (
-        Qwen3ASRForConditionalGeneration,
-    )
 
     ModelRegistry.register_model(
         "Qwen3ASRForConditionalGeneration", Qwen3ASRForConditionalGeneration
@@ -83,22 +101,35 @@ class QwenVLLMTranscribeAligner:
         import torch
         from qwen_asr import Qwen3ASRModel
 
+        from ..asr import detect_platform
+
         _use_native_qwen3_asr()
         self._torch = torch
         self._align = align
         self._device = "cuda:0"
+        platform = detect_platform()
+
+        if platform == "rocm":
+            # Strix Halo (gfx1151) needs a leaner kernel/attention stack than
+            # the CUDA fleet: AITER only ships kernels for gfx942/gfx950, and
+            # gfx1151 has no flash-attention support. setdefault keeps these
+            # overridable for users who know their hardware.
+            os.environ.setdefault("VLLM_ROCM_USE_AITER", "0")
+            os.environ.setdefault("VLLM_ATTENTION_BACKEND", "TRITON_ATTN")
 
         kwargs = {
             "model": model_id,
             "gpu_memory_utilization": gpu_memory_utilization,
             "max_inference_batch_size": max(1, batch_size),
             "max_new_tokens": max_new_tokens,
-            # vllm-pascal P40-validated engine settings. enforce_eager is
-            # required on this stack: the fork's compat shim skips
-            # registering the flashinfer_rotary_embedding custom op on
-            # torch 2.10, but the compilation passes import it
-            # unconditionally, which kills EngineCore during model load
-            # unless compilation is disabled.
+            # vllm-pascal P40-validated engine settings. The same constraints
+            # apply on ROCm/Strix Halo: enforce_eager is required because the
+            # APU has no CUDA-graph support, and the memory caps fit its
+            # unified-memory budget. enforce_eager is also required on the
+            # fork: its compat shim skips registering the
+            # flashinfer_rotary_embedding custom op on torch 2.10, but the
+            # compilation passes import it unconditionally, which kills
+            # EngineCore during model load unless compilation is disabled.
             "enforce_eager": True,
             "async_scheduling": False,
             "enable_prefix_caching": False,
@@ -135,9 +166,10 @@ class QwenVLLMTranscribeAligner:
             }
 
         logger.info(
-            "Loading combined Qwen3-ASR backend %s%s on cuda:0",
+            "Loading combined Qwen3-ASR backend %s%s on cuda:0 (platform=%s)",
             model_id,
             " with forced aligner" if align else "",
+            platform,
         )
         self._model = Qwen3ASRModel.LLM(**kwargs)
 

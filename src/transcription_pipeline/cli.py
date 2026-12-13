@@ -11,8 +11,9 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from .client import RayTranscriptionClient
-from .config import OUTPUT_FORMATS, TranscriptionRequest
+from .config import BACKENDS, OUTPUT_FORMATS, TranscriptionRequest
 from .hotwords import parse_hotwords
+from .local_client import LocalTranscriptionClient
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +36,26 @@ def _formats(value: str) -> tuple[str, ...]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="transcription-pipeline",
-        description="Submit speaker-aware transcription jobs to a remote Ray cluster.",
+        description=(
+            "Submit speaker-aware transcription jobs to a remote Ray cluster "
+            "(backend=remote) or run them in-process on the local GPU "
+            "(backend=local)."
+        ),
     )
     parser.add_argument(
         "audio",
         type=str,
         help="Local audio file or cluster-side path under the shared FS",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=BACKENDS,
+        default=os.getenv("TRANSCRIPTION_BACKEND", "remote"),
+        help=(
+            "Execution backend: 'remote' runs on the Ray cluster, 'local' runs "
+            "in-process on this machine (no Ray, no S3) "
+            "(default: TRANSCRIPTION_BACKEND or remote)"
+        ),
     )
     parser.add_argument(
         "-o",
@@ -50,13 +65,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ray-address",
-        default=os.getenv("TRANSCRIPTION_RAY_ADDRESS", "http://localhost:8265"),
-        help="Ray dashboard address (default: TRANSCRIPTION_RAY_ADDRESS or localhost:8265)",
+        default=None,
+        help=(
+            "Ray dashboard address, remote backend only "
+            "(default: TRANSCRIPTION_RAY_ADDRESS or localhost:8265)"
+        ),
     )
     parser.add_argument(
         "--remote-root",
-        default=os.getenv("TRANSCRIPTION_REMOTE_ROOT", "/data/transcription"),
-        help="Cluster scratch root (default: /data/transcription)",
+        default=None,
+        help=(
+            "Cluster scratch root, remote backend only "
+            "(default: TRANSCRIPTION_REMOTE_ROOT or /data/transcription)"
+        ),
     )
     parser.add_argument("--start", type=float, help="Start offset in seconds")
     parser.add_argument("--duration", type=float, help="Clip duration in seconds")
@@ -92,7 +113,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-align", action="store_false", dest="align")
     parser.add_argument("--fail-fast", action="store_true")
     parser.add_argument("--formats", type=_formats, default=OUTPUT_FORMATS)
-    parser.add_argument("--no-wait", action="store_true", help="Submit and print the job ID")
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="Submit and print the job ID (remote backend only)",
+    )
     parser.add_argument("--keep-remote", action="store_true", help="Do not delete /data job files")
     parser.add_argument("--keep-s3", action="store_true", help="Do not delete S3 artifacts")
     parser.add_argument(
@@ -103,14 +128,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--code-dir",
         type=Path,
-        help="Local package directory to ship via Ray runtime_env (e.g. src)",
+        help=(
+            "Local package directory to ship via Ray runtime_env (e.g. src); "
+            "remote backend only"
+        ),
     )
     parser.add_argument(
         "--venv-python",
-        default=os.getenv("TRANSCRIPTION_VENV_PYTHON"),
-        help="Shared /data venv Python used by the driver and Ray workers",
+        default=None,
+        help=(
+            "Shared /data venv Python used by the driver and Ray workers; "
+            "remote backend only (default: TRANSCRIPTION_VENV_PYTHON)"
+        ),
     )
-    parser.add_argument("--timeout", type=float, help="Job timeout in seconds")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        help="Job timeout in seconds (remote backend only)",
+    )
     parser.add_argument("--force", action="store_true", help="Replace the local output directory")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
     parser.add_argument("--log-level", choices=LOG_LEVELS, default="INFO")
@@ -134,15 +169,50 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--start must be >= 0")
     if args.duration is not None and args.duration <= 0:
         parser.error("--duration must be > 0")
+    if args.backend == "local" and args.no_wait:
+        parser.error(
+            "--no-wait is not supported with --backend local; "
+            "local runs execute synchronously"
+        )
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    if args.backend == "local":
+        unused = [
+            flag
+            for flag, value in (
+                ("--ray-address", args.ray_address),
+                ("--remote-root", args.remote_root),
+                ("--venv-python", args.venv_python),
+                ("--code-dir", args.code_dir),
+            )
+            if value is not None
+        ]
+        if unused:
+            logger.warning(
+                "%s ignored with --backend local (no Ray, no S3)",
+                ", ".join(unused),
+            )
+
+    ray_address = args.ray_address or os.getenv(
+        "TRANSCRIPTION_RAY_ADDRESS", "http://localhost:8265"
+    )
+    remote_root = args.remote_root or os.getenv(
+        "TRANSCRIPTION_REMOTE_ROOT", "/data/transcription"
+    )
+    venv_python = (
+        args.venv_python
+        if args.venv_python is not None
+        else os.getenv("TRANSCRIPTION_VENV_PYTHON")
+    )
+
     try:
         request = TranscriptionRequest(
             input_path=str(Path(args.audio).expanduser()),
+            backend=args.backend,
             start=args.start,
             duration=args.duration,
             diarization_model=args.diarization_model,
@@ -184,12 +254,15 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(output_dir)
 
     try:
-        client = RayTranscriptionClient(
-            args.ray_address,
-            remote_root=args.remote_root,
-            code_dir=args.code_dir,
-            venv_python=args.venv_python,
-        )
+        if args.backend == "local":
+            client = LocalTranscriptionClient()
+        else:
+            client = RayTranscriptionClient(
+                ray_address,
+                remote_root=remote_root,
+                code_dir=args.code_dir,
+                venv_python=venv_python,
+            )
         handle = client.submit(request)
 
         if args.no_wait:
@@ -201,15 +274,22 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload) if args.json else handle.job_id)
             return 0
 
-        from ray.job_submission import JobStatus
+        if args.backend == "local":
+            status_value = handle.status_value()
+            succeeded = status_value == "SUCCEEDED"
+        else:
+            from ray.job_submission import JobStatus
 
-        status = handle.wait(timeout=args.timeout)
-        if status != JobStatus.SUCCEEDED:
+            status = handle.wait(timeout=args.timeout)
+            status_value = status.value
+            succeeded = status == JobStatus.SUCCEEDED
+
+        if not succeeded:
             try:
                 logs = handle.logs()
             except Exception:  # noqa: BLE001
                 logs = "<job logs unavailable>"
-            logger.error("Job %s ended with %s", handle.job_id, status.value)
+            logger.error("Job %s ended with %s", handle.job_id, status_value)
             print(logs, file=sys.stderr)
             if not args.keep_failed:
                 try:
@@ -217,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
                         delete_s3=not args.keep_s3,
                         delete_remote=not args.keep_remote,
                     )
-                except Exception:  # noqa: BLE001
+                except Exception:
                     logger.exception("Cleanup after failure also failed")
             return 1
 

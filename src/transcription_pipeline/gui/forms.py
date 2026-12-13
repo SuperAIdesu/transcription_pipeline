@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import os
 import shutil
 from dataclasses import MISSING, dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from ..config import OUTPUT_FORMATS, TranscriptionRequest
+from ..config import BACKENDS, OUTPUT_FORMATS, TranscriptionRequest
 from ..hotwords import parse_hotwords
 
 
@@ -32,6 +33,15 @@ def request_defaults() -> dict[str, Any]:
 
 
 _REQUEST_DEFAULTS = request_defaults()
+
+
+def default_backend() -> str:
+    """Return the initial backend, overridable via ``TRANSCRIPTION_BACKEND``."""
+    value = (os.getenv("TRANSCRIPTION_BACKEND") or "").strip().lower()
+    if value in BACKENDS:
+        return value
+    default = _REQUEST_DEFAULTS.get("backend", "remote")
+    return default if default in BACKENDS else "remote"
 
 
 def default_output_dir(input_path: str) -> Path:
@@ -90,6 +100,7 @@ class JobDraft:
 
     input_path: str
     output_dir: str = ""
+    backend: str = _REQUEST_DEFAULTS["backend"]
     language: str | None = None
     start: float | None = None
     duration: float | None = None
@@ -128,6 +139,12 @@ class JobDraft:
         input_path = (self.input_path or "").strip()
         if not input_path:
             raise GuiError("An input path is required (local file or cluster path).")
+        backend = (self.backend or "").strip().lower()
+        if backend not in BACKENDS:
+            raise GuiError(
+                f"Unsupported backend {self.backend!r}; "
+                f"expected one of {', '.join(BACKENDS)}."
+            )
         if self.num_speakers is not None and (
             self.min_speakers is not None or self.max_speakers is not None
         ):
@@ -145,6 +162,7 @@ class JobDraft:
             raise GuiError(f"{', '.join(missing)} cannot be empty.")
         return TranscriptionRequest(
             input_path=input_path,
+            backend=backend,
             language=language,
             start=self.start,
             duration=self.duration,

@@ -16,7 +16,7 @@ import ray
 from .artifacts import utc_now, write_json, write_jsonl
 from .assembly import assemble
 from .config import SCHEMA_VERSION, TranscriptionRequest, normalize_language
-from .models import Chunk, ChunkResult, SpeakerTurn, Transcript, Word
+from .models import Chunk, ChunkResult, SpeakerTurn, Transcript, Utterance, Word
 from .stages.vllm import ASRAlignerActor
 from .tasks import chunk_audio, diarize, prepare_audio
 from .transfer import put_bytes, put_file, sha256_file
@@ -136,6 +136,112 @@ def _write_outputs(
                 for turn in diarization.get("turns", [])
             ),
         )
+
+
+def _write_asr_results(
+    run_dir: Path,
+    results: list[ChunkResult],
+) -> None:
+    """Write the per-chunk ASR and alignment artifacts shared by both runners."""
+    write_jsonl(
+        run_dir / "asr.jsonl",
+        [
+            replace(
+                result,
+                words=(),
+                alignment="segment" if result.text else "none",
+            ).to_dict()
+            for result in results
+        ],
+    )
+    write_jsonl(
+        run_dir / "alignment.jsonl",
+        [result.to_dict() for result in results],
+    )
+
+
+def _build_transcript(
+    request: TranscriptionRequest,
+    prepared: dict,
+    duration: float,
+    diarization: dict,
+    utterances: list[Utterance],
+) -> Transcript:
+    source = {
+        "path": request.input_path,
+        "sha256": prepared["sha256"],
+        "duration": round(duration, 3),
+        "clip_start": request.start,
+        "clip_duration": request.duration,
+    }
+    if request.input_s3_key:
+        source["staged_s3_key"] = request.input_s3_key
+        source["staged_name"] = request.input_name
+    return Transcript(
+        schema_version=SCHEMA_VERSION,
+        source=source,
+        config=request.public_config(),
+        speakers=tuple(str(item) for item in diarization.get("speakers", [])),
+        utterances=tuple(utterances),
+    )
+
+
+def _finalize_outputs(
+    run_dir: Path,
+    request: TranscriptionRequest,
+    prepared: dict,
+    duration: float,
+    diarization: dict,
+    chunk_rows: list[dict],
+    results: list[ChunkResult],
+) -> tuple[list[Chunk], list[Utterance], Transcript]:
+    """Turn ASR results into the run artifacts.
+
+    This is the post-ASR tail shared by the remote Ray job and the local
+    runner: ASR/alignment JSONL, utterance assembly, transcript construction
+    and per-format output writing.
+    """
+    chunks = [Chunk.from_dict(row) for row in chunk_rows]
+    _write_asr_results(run_dir, results)
+    utterances = assemble(
+        chunks,
+        results,
+        utterance_gap_s=request.utterance_gap_s,
+        max_utterance_s=request.max_utterance_s,
+    )
+    transcript = _build_transcript(
+        request,
+        prepared,
+        duration,
+        diarization,
+        utterances,
+    )
+    _write_outputs(run_dir, transcript, utterances, diarization, request)
+    return chunks, utterances, transcript
+
+
+def _write_manifest(
+    run_dir: Path,
+    request: TranscriptionRequest,
+    created_at: str,
+    transcript: Transcript,
+    utterances: list[Utterance],
+    chunk_count: int,
+) -> dict:
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "job_id": request.job_id,
+        "created_at": created_at,
+        "updated_at": utc_now(),
+        "status": "succeeded",
+        "source": transcript.source,
+        "config": transcript.config,
+        "speakers": list(transcript.speakers),
+        "utterance_count": len(utterances),
+        "chunk_count": chunk_count,
+    }
+    write_json(run_dir / "manifest.json", manifest)
+    return manifest
 
 
 def upload_artifacts(request: TranscriptionRequest, run_dir: Path) -> dict:
@@ -299,61 +405,24 @@ def run(request: TranscriptionRequest) -> dict:
 
         results = _transcribe_chunks(chunk_rows, request)
 
-        chunks = [Chunk.from_dict(row) for row in chunk_rows]
-        write_jsonl(
-            run_dir / "asr.jsonl",
-            [
-                replace(
-                    result,
-                    words=(),
-                    alignment="segment" if result.text else "none",
-                ).to_dict()
-                for result in results
-            ],
-        )
-        write_jsonl(
-            run_dir / "alignment.jsonl",
-            [result.to_dict() for result in results],
-        )
-
-        utterances = assemble(
-            chunks,
+        chunks, utterances, transcript = _finalize_outputs(
+            run_dir,
+            request,
+            prepared,
+            duration,
+            diarization,
+            chunk_rows,
             results,
-            utterance_gap_s=request.utterance_gap_s,
-            max_utterance_s=request.max_utterance_s,
         )
-        source = {
-            "path": request.input_path,
-            "sha256": prepared["sha256"],
-            "duration": round(duration, 3),
-            "clip_start": request.start,
-            "clip_duration": request.duration,
-        }
-        if request.input_s3_key:
-            source["staged_s3_key"] = request.input_s3_key
-            source["staged_name"] = request.input_name
-        transcript = Transcript(
-            schema_version=SCHEMA_VERSION,
-            source=source,
-            config=request.public_config(),
-            speakers=tuple(str(item) for item in diarization.get("speakers", [])),
-            utterances=tuple(utterances),
-        )
-        _write_outputs(run_dir, transcript, utterances, diarization, request)
 
-        manifest = {
-            "schema_version": SCHEMA_VERSION,
-            "job_id": request.job_id,
-            "created_at": created_at,
-            "updated_at": utc_now(),
-            "status": "succeeded",
-            "source": transcript.source,
-            "config": transcript.config,
-            "speakers": list(transcript.speakers),
-            "utterance_count": len(utterances),
-            "chunk_count": len(chunks),
-        }
-        write_json(run_dir / "manifest.json", manifest)
+        _write_manifest(
+            run_dir,
+            request,
+            created_at,
+            transcript,
+            utterances,
+            len(chunks),
+        )
 
         upload = upload_artifacts(request, run_dir)
 

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import os
+import sys
+import types
 from pathlib import Path
 
 import pandas as pd
 
 from transcription_pipeline.models import Chunk
+from transcription_pipeline.stages import vllm as vllm_module
 from transcription_pipeline.stages.vllm import (
     ASRAlignerActor,
     QwenVLLMTranscribeAligner,
@@ -115,3 +119,69 @@ def test_actor_returns_serializable_rows() -> None:
     ]
     assert rows.iloc[0]["chunk_id"] == "chunk-000001"
     assert '"hello"' in rows.iloc[0]["words_json"]
+
+
+def test_use_native_qwen3_asr_noop_without_fork_module(monkeypatch) -> None:
+    monkeypatch.setattr(vllm_module, "_native_qwen3_asr_registered", False)
+    monkeypatch.setitem(
+        sys.modules, "vllm.model_executor.models.qwen3_asr", None
+    )
+
+    vllm_module._use_native_qwen3_asr()  # must not raise
+
+
+class _RecordingLLM:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        return object()
+
+
+def _construct_backend(
+    monkeypatch, platform: str
+) -> tuple[QwenVLLMTranscribeAligner, _RecordingLLM]:
+    # Inject a fake qwen_asr module: qwen-asr is a cluster-only dependency
+    # (it pins transformers==4.57.6 and cannot coexist with vLLM >= 0.35),
+    # so the tests must not require a real installation.
+    recorder = _RecordingLLM()
+    fake_qwen_asr = types.ModuleType("qwen_asr")
+    fake_qwen_asr.Qwen3ASRModel = types.SimpleNamespace(LLM=recorder)
+    monkeypatch.setitem(sys.modules, "qwen_asr", fake_qwen_asr)
+    monkeypatch.setattr(vllm_module, "_use_native_qwen3_asr", lambda: None)
+    monkeypatch.setattr(
+        "transcription_pipeline.asr.detect_platform", lambda: platform
+    )
+    backend = QwenVLLMTranscribeAligner(
+        "model-id",
+        "aligner-id",
+        batch_size=1,
+        max_new_tokens=8,
+        align=False,
+        gpu_memory_utilization=0.5,
+    )
+    return backend, recorder
+
+
+def test_rocm_sets_conservative_env_defaults(monkeypatch) -> None:
+    monkeypatch.delenv("VLLM_ROCM_USE_AITER", raising=False)
+    monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
+
+    _, recorder = _construct_backend(monkeypatch, "rocm")
+
+    assert os.environ["VLLM_ROCM_USE_AITER"] == "0"
+    assert os.environ["VLLM_ATTENTION_BACKEND"] == "TRITON_ATTN"
+    # Same engine constraints on both platforms.
+    assert recorder.calls[0]["enforce_eager"] is True
+    assert recorder.calls[0]["max_num_seqs"] == 1
+
+
+def test_cuda_does_not_set_rocm_env_defaults(monkeypatch) -> None:
+    monkeypatch.delenv("VLLM_ROCM_USE_AITER", raising=False)
+    monkeypatch.delenv("VLLM_ATTENTION_BACKEND", raising=False)
+
+    _construct_backend(monkeypatch, "cuda")
+
+    assert "VLLM_ROCM_USE_AITER" not in os.environ
+    assert "VLLM_ATTENTION_BACKEND" not in os.environ

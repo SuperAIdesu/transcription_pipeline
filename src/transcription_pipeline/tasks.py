@@ -6,6 +6,7 @@ from pathlib import Path
 import ray
 
 from .artifacts import write_json, write_jsonl
+from .asr import detect_platform
 from .audio import canonicalize, probe_duration, source_sha256
 from .chunking import build_chunks
 from .models import DiarizationResult
@@ -41,8 +42,7 @@ def resolve_input_source(
     return source
 
 
-@ray.remote(num_cpus=1)
-def prepare_audio(
+def prepare_audio_impl(
     input_path: str,
     work_dir: str,
     start: float | None,
@@ -72,8 +72,7 @@ def prepare_audio(
     }
 
 
-@ray.remote(num_gpus=1)
-def diarize(
+def diarize_impl(
     canonical_path: str,
     duration: float,
     run_dir: str,
@@ -87,10 +86,14 @@ def diarize(
 ) -> dict:
     from .stages.diarization import PyannoteDiarizer
 
+    # Prefer an accelerator when one is visible. On the Ray cluster the actor
+    # always holds a GPU (num_gpus=1), so this resolves to "cuda:0" exactly as
+    # before; the local backend transparently falls back to CPU-only hosts.
+    device = "cpu" if detect_platform() == "cpu" else "cuda:0"
     diarizer = PyannoteDiarizer(
         model_id,
         os.getenv("HF_TOKEN"),
-        "cuda:0",
+        device,
     )
     try:
         result = diarizer.diarize(
@@ -116,8 +119,7 @@ def diarize(
     return result.to_dict()
 
 
-@ray.remote(num_cpus=1)
-def chunk_audio(
+def chunk_audio_impl(
     canonical_path: str,
     duration: float,
     diarization: dict,
@@ -155,3 +157,10 @@ def chunk_audio(
         [chunk.to_dict(relative_to=job_dir) for chunk in chunks],
     )
     return [chunk.to_dict() for chunk in chunks]
+
+
+# Remote aliases keep ``prepare_audio.remote(...)`` call sites unchanged while
+# exposing plain implementations for the local (non-Ray) runner.
+prepare_audio = ray.remote(num_cpus=1)(prepare_audio_impl)
+diarize = ray.remote(num_gpus=1)(diarize_impl)
+chunk_audio = ray.remote(num_cpus=1)(chunk_audio_impl)

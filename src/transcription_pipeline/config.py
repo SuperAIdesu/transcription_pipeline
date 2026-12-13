@@ -15,6 +15,11 @@ SCHEMA_VERSION = 1
 
 OUTPUT_FORMATS = ("json", "txt", "srt", "vtt", "rttm")
 
+# Where the ASR model runs: "remote" executes the job on the Ray cluster
+# (GPU actors via Ray Data), "local" runs the whole pipeline in-process on
+# the local GPU (vLLM, e.g. AMD Strix Halo / ROCm).
+BACKENDS = ("remote", "local")
+
 LANGUAGE_ALIASES = {
     "ar": "Arabic",
     "cs": "Czech",
@@ -80,6 +85,7 @@ class TranscriptionRequest:
     input_path: str
     job_id: str = ""
     job_dir: str = ""
+    backend: str = "remote"
     keep_remote: bool = False
     input_s3_key: str | None = None
     input_s3_url: str | None = None
@@ -122,6 +128,11 @@ class TranscriptionRequest:
             raise ValueError("input_path is required")
         object.__setattr__(self, "input_path", str(self.input_path))
         object.__setattr__(self, "job_dir", str(self.job_dir))
+        if self.backend not in BACKENDS:
+            raise ValueError(
+                f"backend must be one of {', '.join(BACKENDS)}, "
+                f"got {self.backend!r}"
+            )
         if self.start is not None and self.start < 0:
             raise ValueError("start must be >= 0")
         if self.duration is not None and self.duration <= 0:

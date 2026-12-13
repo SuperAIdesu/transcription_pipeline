@@ -1,7 +1,11 @@
 # transcription-pipeline
 
 Long-form speaker-aware transcription with pyannote diarization, Qwen ASR, and
-Qwen forced alignment, running as a single-file job on a remote Ray cluster.
+Qwen forced alignment. It runs as a single-file job in one of two execution
+backends: the default remote Ray cluster, or a fully in-process local run on an
+AMD Strix Halo GPU (ROCm/vLLM). See
+[docs/strix-halo-local-asr.md](docs/strix-halo-local-asr.md) for the local
+backend.
 
 The pipeline:
 
@@ -17,8 +21,11 @@ The pipeline:
 6. Uploads the outputs to S3/MinIO through presigned PUT URLs and removes the
    cluster scratch directory.
 
-The CLI/client path is Ray-only and has no resume support. Each job handles
-one input file and starts from scratch.
+Steps 1–5 are the same in both backends. On the local backend the whole
+pipeline runs in-process and outputs are written directly under
+`runs/jobs/<id>/`, so step 6 (S3 staging and presigned URLs) and the Ray
+submission do not apply. Neither backend supports resume; each job handles one
+input file and starts from scratch.
 
 ## Architecture
 
@@ -44,6 +51,57 @@ local output directory
 running the Python client; artifacts come back through S3. S3 credentials stay
 on the client: the cluster job only receives short-lived, object-scoped
 presigned URLs.
+
+The local backend skips Ray and S3 entirely and runs every stage in the same
+process on the local GPU:
+
+```text
+local Python process (this machine, AMD Strix Halo)
+  ├─ prepare: canonicalize + hash
+  ├─ diarization (local GPU)
+  ├─ chunking
+  ├─ ASR: in-process vLLM engine (local GPU)
+  └─ driver: assemble + write
+  │
+  ▼
+runs/jobs/<job_id>/  (fetched directly from disk, no presigned URLs)
+```
+
+Word-level alignment is only available on the remote backend; the local
+backend produces segment-level timings (`alignment="segment"`). See the local
+runbook for the reason and the rest of the constraints.
+
+## Local GPU backend (Strix Halo / ROCm)
+
+Selecting `--backend local` (or `TRANSCRIPTION_BACKEND=local`) runs prepare,
+diarization, chunking, ASR, and assembly entirely in-process on the local AMD
+Strix Halo GPU via vLLM/ROCm. No Ray cluster and no S3 bucket are involved:
+outputs land under `runs/jobs/<id>/` and are read back directly.
+
+Requirements: an AMD Strix Halo APU (Ryzen AI MAX+ 395 / Radeon 8060S, gfx1151)
+and ROCm >= 7.0.2. Install the optional dependencies once:
+
+```bash
+uv sync --extra local
+```
+
+This pulls vLLM (`0.35.0+rocm101`), the ROCm torch build, and the per-arch
+device packages from the official vLLM ROCm wheel index. The default ASR model
+is unchanged (`Qwen/Qwen3-ASR-1.7B`; override with `--asr-model`). Set
+`HF_TOKEN` if the model is gated.
+
+Known limitation: word-level alignment is **not** available locally. The local
+backend emits segment-level timings (`alignment="segment"`) because the
+`qwen-asr` forced aligner pins `transformers==4.57.6`, which conflicts with the
+vLLM/ROCm stack. Use the remote backend when word-level timings are required.
+
+The backend applies conservative ROCm defaults before building the engine
+(`VLLM_ROCM_USE_AITER=0`, `VLLM_ATTENTION_BACKEND=TRITON_ATTN`,
+`VLLM_WORKER_MULTIPROC_METHOD=spawn`, eager mode, one sequence per batch); all
+are user-overridable. See
+[docs/strix-halo-local-asr.md](docs/strix-halo-local-asr.md) for the full
+runbook: quickstart, environment table, unified-memory tuning, host-side
+testing, and troubleshooting.
 
 ## Cluster requirements
 
@@ -171,10 +229,14 @@ verification for those transfers and is not secret.
 Optional Ray/shared-FS settings:
 
 ```text
+TRANSCRIPTION_BACKEND=remote                            # or local; default remote
 TRANSCRIPTION_RAY_ADDRESS=http://localhost:8265
 TRANSCRIPTION_REMOTE_ROOT=/data/transcription
 TRANSCRIPTION_VENV_PYTHON=/data/venvs/transcription-2.56.1/bin/python
 ```
+
+`TRANSCRIPTION_BACKEND` selects the execution backend when `--backend` is not
+given. The Ray and S3 settings below only apply to the remote backend.
 
 `HF_TOKEN` is still read from the local environment or `.env` and forwarded to
 the Ray job through `runtime_env.env_vars`, because gated model downloads need
@@ -193,11 +255,17 @@ transcription-pipeline ./meeting.mp3 \
 # Or use a file already on the cluster's shared filesystem
 transcription-pipeline /data/inputs/meeting.mp3 \
   -o runs/meeting
+
+# Run entirely on the local GPU, no Ray and no S3
+transcription-pipeline ./meeting.mp3 \
+  --backend local \
+  -o runs/meeting
 ```
 
 Useful options:
 
 ```text
+--backend remote|local    # default: TRANSCRIPTION_BACKEND or remote
 --language English
 --hotwords "Nvidia, Blackwell"
 --num-speakers 2
@@ -217,6 +285,10 @@ Useful options:
 --timeout 3600
 --force                   # replace the local output directory
 ```
+
+`--no-wait` is rejected for `--backend local`, which is always synchronous. The
+Ray/S3 options (`--ray-address`, `--venv-python`, `--keep-s3`, `--keep-remote`,
+and friends) are ignored in local mode.
 
 `input_path` may be either:
 
@@ -298,18 +370,22 @@ TRANSCRIPTION_GUI_SHOW=0          # do not open a browser automatically
 
 The GUI reads the same `.env` / environment variables as the client:
 
+- The **Execution backend** select in the Connection section chooses remote or
+  local per job; `TRANSCRIPTION_BACKEND` sets its default. Local mode disables
+  the Ray/S3 fields and preflights the local GPU instead.
 - Ray address and remote root default to `TRANSCRIPTION_RAY_ADDRESS` and
   `TRANSCRIPTION_REMOTE_ROOT`.
 - `TRANSCRIPTION_VENV_PYTHON` sets the shared `/data` worker venv.
 - `TRANSCRIPTION_CODE_DIR` can override the auto-detected `src/` directory.
-- S3 must be configured before the submit button is enabled. Credentials are
+- S3 must be configured before a remote submit is enabled. Credentials are
   used only by the local client; the Ray job receives presigned URLs.
 - `HF_TOKEN` is forwarded to the Ray job but is never shown in the UI.
 
 Workflow:
 
-1. Drop in an audio file (staged through S3 automatically) or enter a path that
-   exists on the cluster's shared filesystem.
+1. Drop in an audio file (staged through S3 automatically on the remote
+   backend; read in place on the local backend) or enter a path that exists on
+   the cluster's shared filesystem.
 2. Optionally set the language and hotwords. Advanced options (start offset,
    duration, speaker number hint, output directory, formats, alignment) and
    connection settings are collapsed by default.

@@ -15,6 +15,7 @@ from ..config import LANGUAGE_ALIASES, OUTPUT_FORMATS
 from ..hotwords import parse_hotwords
 from .forms import (
     JobDraft,
+    default_backend,
     is_nonempty_dir,
     request_defaults,
 )
@@ -26,6 +27,10 @@ from .session import (
 
 LANGUAGES = sorted({value for value in LANGUAGE_ALIASES.values()})
 ACCEPT_AUDIO = 'audio/*,.mp3,.wav,.m4a,.flac'
+BACKEND_OPTIONS = {
+    "remote": "Ray cluster (remote)",
+    "local": "Local GPU (this machine)",
+}
 
 
 def _float_or_none(value: Any) -> float | None:
@@ -94,23 +99,7 @@ def build_new_job_form(
     with ui.column().classes("w-full max-w-xl mx-auto gap-4"):
         ui.label("New transcription").classes("text-xl font-semibold tracking-tight")
 
-        blocking = [
-            warning for warning in preflight.warnings if not warning.startswith("HF_TOKEN")
-        ]
-        hf_warning = next(
-            (warning for warning in preflight.warnings if warning.startswith("HF_TOKEN")),
-            None,
-        )
-        if blocking:
-            with ui.element("div").classes("alert alert-error"):
-                ui.icon("error")
-                with ui.column().classes("gap-0"):
-                    for warning in blocking:
-                        ui.label(warning).classes("text-sm")
-        if hf_warning:
-            with ui.element("div").classes("alert alert-warning"):
-                ui.icon("warning")
-                ui.label(hf_warning).classes("text-sm")
+        warning_box = ui.column().classes("w-full gap-2")
 
         with ui.element("section").classes(
             "sheet p-5 sm:p-7 w-full flex flex-col gap-5"
@@ -342,6 +331,20 @@ def build_new_job_form(
                 ):
                     ui.label("Connection")
                 with ui.element("div").classes("collapse-content px-0"):
+                    with ui.column().classes("w-full gap-1 pt-2 pb-1"):
+                        backend_select = (
+                            ui.select(
+                                options=BACKEND_OPTIONS,
+                                value=default_backend(),
+                                label="Execution backend",
+                            )
+                            .props("outlined dense")
+                            .classes("w-full")
+                        )
+                        backend_select.tooltip(
+                            "Remote submits the job to the Ray cluster. Local runs "
+                            "the whole pipeline in-process on this machine's GPU."
+                        )
                     with ui.element("div").classes(
                         "grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2"
                     ):
@@ -381,32 +384,47 @@ def build_new_job_form(
                             .props("outlined dense")
                             .classes("w-full")
                         )
-                    with ui.column().classes("w-full gap-1 pt-3"):
-                        _status_line(
-                            "S3",
-                            preflight.s3_detail,
-                            ok=preflight.s3_configured,
-                        )
-                        _status_line(
-                            "HF token",
-                            "set" if preflight.hf_token else "not set",
-                            ok=preflight.hf_token,
-                        )
-                        _status_line(
-                            "Ray package",
-                            "available" if preflight.ray_available else "missing",
-                            ok=preflight.ray_available,
-                        )
-                        _status_line(
-                            "Code dir",
-                            preflight.detected_code_dir or "use auto-detect",
-                            ok=preflight.detected_code_dir is not None,
-                        )
-                        _status_line(
-                            "Worker venv",
-                            preflight.venv_python or "not set",
-                            ok=bool(preflight.venv_python),
-                        )
+                    remote_inputs = (
+                        ray_address,
+                        remote_root,
+                        code_dir,
+                        python_executable,
+                        venv_python,
+                    )
+                    with ui.row().classes("w-full gap-x-6 gap-y-1 pt-3 flex-wrap"):
+                        with ui.column().classes("grow gap-1") as remote_status:
+                            _status_line(
+                                "S3",
+                                preflight.s3_detail,
+                                ok=preflight.s3_configured,
+                            )
+                            _status_line(
+                                "Ray package",
+                                "available" if preflight.ray_available else "missing",
+                                ok=preflight.ray_available,
+                            )
+                            _status_line(
+                                "Code dir",
+                                preflight.detected_code_dir or "use auto-detect",
+                                ok=preflight.detected_code_dir is not None,
+                            )
+                            _status_line(
+                                "Worker venv",
+                                preflight.venv_python or "not set",
+                                ok=bool(preflight.venv_python),
+                            )
+                        with ui.column().classes("grow gap-1") as local_status:
+                            _status_line(
+                                "Local GPU",
+                                preflight.local_detail,
+                                ok=preflight.local_available,
+                            )
+                        with ui.column().classes("grow gap-1"):
+                            _status_line(
+                                "HF token",
+                                "set" if preflight.hf_token else "not set",
+                                ok=preflight.hf_token,
+                            )
 
             ui.element("div").classes("sheet-divider")
 
@@ -416,11 +434,58 @@ def build_new_job_form(
                     .props("unelevated no-caps")
                     .classes("btn btn-neutral w-full sm:w-auto")
                 )
-                if not preflight.can_submit:
-                    submit.disable()
-                    submit.tooltip(
-                        "S3 must be configured and ray must be installed before submitting."
+            submit_hint = ui.label("").classes("text-xs muted w-full text-right")
+
+            def render_warnings() -> None:
+                warnings = preflight.warnings_for(
+                    str(backend_select.value or "remote")
+                )
+                blocking = [
+                    warning
+                    for warning in warnings
+                    if not warning.startswith("HF_TOKEN")
+                ]
+                hf_warning = next(
+                    (warning for warning in warnings if warning.startswith("HF_TOKEN")),
+                    None,
+                )
+                warning_box.clear()
+                with warning_box:
+                    if blocking:
+                        with ui.element("div").classes("alert alert-error"):
+                            ui.icon("error")
+                            with ui.column().classes("gap-0"):
+                                for warning in blocking:
+                                    ui.label(warning).classes("text-sm")
+                    if hf_warning:
+                        with ui.element("div").classes("alert alert-warning"):
+                            ui.icon("warning")
+                            ui.label(hf_warning).classes("text-sm")
+
+            def sync_backend() -> None:
+                backend_value = str(backend_select.value or "remote")
+                local = backend_value == "local"
+                for field in remote_inputs:
+                    field.set_enabled(not local)
+                remote_status.set_visibility(not local)
+                local_status.set_visibility(local)
+                render_warnings()
+                allowed = preflight.can_submit(backend_value)
+                submit.set_enabled(allowed)
+                if allowed:
+                    submit_hint.set_text("")
+                elif local:
+                    submit_hint.set_text(
+                        "A local GPU is required before submitting a local job."
                     )
+                else:
+                    submit_hint.set_text(
+                        "S3 must be configured and ray must be installed "
+                        "before submitting a remote job."
+                    )
+
+            backend_select.on_value_change(lambda _event: sync_backend())
+            sync_backend()
 
         with ui.element("details").classes("collapse collapse-arrow w-full"):
             with ui.element("summary").classes(
@@ -449,6 +514,7 @@ def build_new_job_form(
         return JobDraft(
             input_path=input_path,
             output_dir=str(output_dir.value or "").strip(),
+            backend=str(backend_select.value or "remote"),
             language=(
                 None
                 if not language.value or language.value == "Auto"
@@ -463,13 +529,17 @@ def build_new_job_form(
         )
 
     def collect_connection() -> ConnectionSettings:
-        return ConnectionSettings(
+        connection = ConnectionSettings(
             ray_address=str(ray_address.value or ""),
             remote_root=str(remote_root.value or ""),
             code_dir=str(code_dir.value or "").strip() or None,
             python_executable=str(python_executable.value or "python"),
             venv_python=str(venv_python.value or "").strip() or None,
-        ).normalized()
+        )
+        # Local jobs never touch the cluster, so skip remote validation.
+        if str(backend_select.value or "remote") == "local":
+            return connection
+        return connection.normalized()
 
     async def _submit() -> None:
         submit.disable()

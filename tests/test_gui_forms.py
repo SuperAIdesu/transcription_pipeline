@@ -9,6 +9,7 @@ from transcription_pipeline.gui.forms import (
     GuiError,
     JobDraft,
     OutputDirNotEmpty,
+    default_backend,
     default_output_dir,
     is_nonempty_dir,
     request_defaults,
@@ -50,7 +51,39 @@ def test_request_defaults_exposes_dataclass_defaults() -> None:
     assert defaults["formats"] == TranscriptionRequest(input_path="x").formats
     assert defaults["max_chunk_s"] == 30.0
     assert defaults["min_turn_s"] == 0.4
+    assert defaults["backend"] == "remote"
     assert "input_path" not in defaults
+
+
+def test_backend_defaults_to_remote(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TRANSCRIPTION_BACKEND", raising=False)
+    assert default_backend() == "remote"
+    assert JobDraft(input_path="/data/meeting.mp3").to_request().backend == "remote"
+
+
+def test_backend_passes_through_to_request() -> None:
+    draft = JobDraft(input_path="/data/meeting.mp3", backend="local")
+    assert draft.to_request().backend == "local"
+
+
+def test_backend_is_normalized() -> None:
+    draft = JobDraft(input_path="/data/meeting.mp3", backend=" Local ")
+    assert draft.to_request().backend == "local"
+
+
+def test_invalid_backend_is_rejected() -> None:
+    draft = JobDraft(input_path="/data/meeting.mp3", backend="cluster")
+    with pytest.raises(GuiError, match="Unsupported backend"):
+        draft.to_request()
+
+
+def test_default_backend_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TRANSCRIPTION_BACKEND", "local")
+    assert default_backend() == "local"
+    monkeypatch.setenv("TRANSCRIPTION_BACKEND", "bogus")
+    assert default_backend() == "remote"
+    monkeypatch.delenv("TRANSCRIPTION_BACKEND")
+    assert default_backend() == "remote"
 
 
 def test_json_is_always_requested() -> None:

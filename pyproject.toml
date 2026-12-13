@@ -8,12 +8,17 @@ authors = [
 ]
 requires-python = ">=3.12,<3.15"
 dependencies = [
+    # NOTE: the cluster-side ASR stack (qwen-asr, vllm-pascal, torch cu126)
+    # is intentionally NOT declared here — the cluster venv is built by
+    # `transcription-pipeline-setup-env`, which installs and pins those
+    # packages itself. qwen-asr 0.0.6 pins transformers==4.57.6 and cannot
+    # coexist with the `local` extra (vLLM >= 0.35 needs transformers >=
+    # 5.16), so it must stay out of the default/lock resolution.
     "av>=14",
     "boto3>=1.44.19",
     "librosa>=1.0.1",
     "pyannote-audio>=4.2.0",
     "python-dotenv",
-    "qwen-asr>=0.0.6",
     "ray[data]==2.56.1",
     "soundfile>=0.14.0",
 ]
@@ -23,6 +28,61 @@ gui = [
     # FastAPI 0.165.1 calls OpenTelemetry's get_logger with positional args.
     "fastapi>=0.165.2",
     "nicegui>=4.1.0,<5",
+]
+# Local ASR backend: run the pipeline in-process on the local GPU via vLLM
+# (AMD Strix Halo / gfx1151, ROCm wheels from wheels.vllm.ai/rocm/; see
+# docs/strix-halo-local-asr.md). Install with: uv sync --extra local
+# NOTE: the ROCm wheels are cp314 manylinux x86_64 only; tool.uv.environments
+# restricts the lockfile to that platform. Because uv resolves extras as a
+# union, torch resolves to the ROCm build in the default environment too
+# (it outranks the PyPI build and satisfies pyannote); the heavy per-arch
+# device packages and vLLM itself remain opt-in via this extra.
+local = [
+    "amd-aiter>=0.1.30",
+    "amdsmi>=27.1",
+    "amd-torch-device-gfx1100",
+    "amd-torch-device-gfx1101",
+    "amd-torch-device-gfx110x",
+    "amd-torch-device-gfx1150",
+    "amd-torch-device-gfx1151",
+    "amd-torch-device-gfx115x",
+    "amd-torch-device-gfx12-0",
+    "amd-torch-device-gfx1200",
+    "amd-torch-device-gfx1201",
+    "amd-torch-device-gfx90a",
+    "amd-torch-device-gfx942",
+    "amd-torch-device-gfx950",
+    "amd-torchvision-device-gfx1100",
+    "amd-torchvision-device-gfx1101",
+    "amd-torchvision-device-gfx1150",
+    "amd-torchvision-device-gfx1151",
+    "amd-torchvision-device-gfx1200",
+    "amd-torchvision-device-gfx1201",
+    "amd-torchvision-device-gfx90a",
+    "amd-torchvision-device-gfx942",
+    "amd-torchvision-device-gfx950",
+    "flash-attn>=2.8.4",
+    "rocm-bootstrap",
+    "rocm-sdk-core>=10.1",
+    "rocm>=10.1",
+    "rocm-sdk-libraries>=10.1",
+    "rocm-sdk-device-gfx1100",
+    "rocm-sdk-device-gfx1101",
+    "rocm-sdk-device-gfx1150",
+    "rocm-sdk-device-gfx1151",
+    "rocm-sdk-device-gfx1200",
+    "rocm-sdk-device-gfx1201",
+    "rocm-sdk-device-gfx90a",
+    "rocm-sdk-device-gfx942",
+    "rocm-sdk-device-gfx950",
+    "torch>=2.13",
+    "torchaudio>=2.11",
+    "torchvision>=0.28",
+    "triton>=3.8",
+    # The vLLM ROCm wheel imports uvloop (vllm.v1.utils) but does not
+    # declare it in its metadata; declare it here so the extra is complete.
+    "uvloop>=0.21",
+    "vllm>=0.35.0",
 ]
 
 [project.scripts]
@@ -40,15 +100,169 @@ dev = [
 ]
 
 [tool.uv]
+# The pipeline targets Linux (remote Ray cluster and the local AMD Strix
+# Halo APU), and the ROCm wheels in the `local` extra are cp314 manylinux
+# x86_64 only, so the lockfile is restricted to that single environment.
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64' and python_full_version == '3.14.*'",
+]
 # Python 3.14 needs current numba/llvmlite wheels. These are resolution
 # constraints for the dev environment, not runtime requirements.
 constraint-dependencies = [
     "numba>=0.65",
     "numpy>=2.4",
 ]
+# vLLM's wheel pins fastapi[standard]<0.137 for its OpenAI server, which
+# conflicts with NiceGUI (fastapi>=0.143.1). We only use vLLM's offline
+# LLM engine (never its server entrypoints), so override the pin to the
+# GUI-compatible range. If vLLM's OpenAI server is ever needed locally,
+# remove this override and keep the extras in separate environments.
+override-dependencies = [
+    "fastapi>=0.165.2",
+]
+
+# ROCm wheels for the optional `local` backend (AMD Strix Halo / gfx1151).
+# `explicit` keeps this index out of the default resolution; only the
+# packages pinned below via tool.uv.sources are served from it, and only
+# when the `local` extra is requested.
+[[tool.uv.index]]
+name = "vllm-rocm"
+url = "https://wheels.vllm.ai/rocm/"
+explicit = true
+
+[tool.uv.sources]
+amd-aiter = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amdsmi = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx1100 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx1101 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx110x = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx1150 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx1151 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx115x = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx12-0 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx1200 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx1201 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx90a = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx942 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torch-device-gfx950 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torchvision-device-gfx1100 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torchvision-device-gfx1101 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torchvision-device-gfx1150 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torchvision-device-gfx1151 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torchvision-device-gfx1200 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torchvision-device-gfx1201 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torchvision-device-gfx90a = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torchvision-device-gfx942 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+amd-torchvision-device-gfx950 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+flash-attn = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-bootstrap = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-core = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-device-gfx1100 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-device-gfx1101 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-device-gfx1150 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-device-gfx1151 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-device-gfx1200 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-device-gfx1201 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-device-gfx90a = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-device-gfx942 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-device-gfx950 = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+rocm-sdk-libraries = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+torch = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+torchaudio = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+torchvision = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+triton = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
+vllm = [
+    { index = "vllm-rocm", marker = "extra == 'local'" },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Integration tests load model weights and run real inference; opt in
+# explicitly with `pytest -m integration`.
+addopts = "-m 'not integration'"
 markers = [
     "integration: tests that load model weights and run inference",
 ]

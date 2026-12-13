@@ -74,6 +74,9 @@ class ConnectionSettings:
         )
 
 
+_HF_WARNING = "HF_TOKEN is not set. Gated diarization models may fail to load."
+
+
 @dataclass(frozen=True, slots=True)
 class Preflight:
     s3_configured: bool
@@ -83,10 +86,22 @@ class Preflight:
     detected_code_dir: str | None
     warnings: tuple[str, ...]
     venv_python: str | None = None
+    local_available: bool = True
+    local_detail: str = ""
+    local_warnings: tuple[str, ...] = ()
 
-    @property
-    def can_submit(self) -> bool:
+    def can_submit(self, backend: str = "remote") -> bool:
+        """Whether jobs for ``backend`` may be submitted from this machine."""
+        if backend == "local":
+            return self.local_available
         return self.s3_configured and self.ray_available
+
+    def warnings_for(self, backend: str = "remote") -> tuple[str, ...]:
+        """Preflight warnings relevant to ``backend`` (HF warning included)."""
+        base = self.local_warnings if backend == "local" else self.warnings
+        if not self.hf_token:
+            return (*base, _HF_WARNING)
+        return tuple(base)
 
 
 def preflight() -> Preflight:
@@ -111,12 +126,34 @@ def preflight() -> Preflight:
             "S3 is not configured. Set TRANSCRIPTION_S3_BUCKET and the AWS "
             "credentials before submitting a job."
         )
-    if not hf_token:
-        warnings.append(
-            "HF_TOKEN is not set. Gated diarization models may fail to load."
-        )
     if not ray_available:
         warnings.append("The ray package is not installed; jobs cannot be submitted.")
+
+    # Local mode runs in-process and needs neither S3 nor Ray; it only needs a
+    # usable accelerator. detect_platform() imports torch, so guard it in case
+    # the optional local stack is missing.
+    local_available = False
+    local_detail = "not available"
+    try:
+        from ..asr import detect_platform
+
+        platform = detect_platform()
+    except Exception as error:  # noqa: BLE001 - shown in the UI
+        local_detail = f"could not detect a local GPU: {error}"
+    else:
+        if platform == "cpu":
+            local_detail = "no GPU detected (CPU only)"
+        else:
+            local_available = True
+            local_detail = f"{platform} GPU detected"
+
+    local_warnings: list[str] = []
+    if not local_available:
+        local_warnings.append(
+            "No local GPU was detected. The local backend needs ROCm or CUDA "
+            "with the optional local dependencies installed."
+        )
+
     return Preflight(
         s3_configured=s3_configured,
         s3_detail=s3_detail,
@@ -125,6 +162,9 @@ def preflight() -> Preflight:
         detected_code_dir=str(detected) if detected else None,
         warnings=tuple(warnings),
         venv_python=venv_python,
+        local_available=local_available,
+        local_detail=local_detail,
+        local_warnings=tuple(local_warnings),
     )
 
 
@@ -139,10 +179,27 @@ def default_client_factory(connection: ConnectionSettings) -> RayTranscriptionCl
     )
 
 
+def default_local_client_factory() -> Any:
+    # Imported lazily so the remote-only install (and the other lanes) stay
+    # importable without the local backend module.
+    try:
+        from ..local_client import LocalTranscriptionClient
+    except ImportError as error:  # pragma: no cover - depends on the install
+        raise GuiError(
+            "The local backend is unavailable: could not import "
+            f"transcription_pipeline.local_client ({error})."
+        ) from error
+    return LocalTranscriptionClient()
+
+
 @dataclass(slots=True)
 class JobRecord:
     job_id: str = ""
+    # "remote" for a live submitted job (either backend), "local" for results
+    # loaded from disk. The execution backend is tracked separately in
+    # ``backend`` so the two concepts never collide.
     mode: str = "remote"
+    backend: str = "remote"
     status: str = "SUBMITTING"
     stage: str = "Submitting"
     input_path: str = ""
@@ -224,6 +281,7 @@ class JobSession:
         self,
         *,
         client_factory: Callable[[ConnectionSettings], Any] | None = None,
+        local_client_factory: Callable[[], Any] | None = None,
         poll_interval: float = 2.0,
         log_interval: float = 5.0,
         cleanup_on_success: bool = True,
@@ -231,6 +289,9 @@ class JobSession:
         self.record: JobRecord | None = None
         self.handle: Any | None = None
         self._client_factory = client_factory or default_client_factory
+        self._local_client_factory = (
+            local_client_factory or default_local_client_factory
+        )
         self._poll_interval = max(0.01, poll_interval)
         self._log_interval = max(0.0, log_interval)
         self._cleanup_on_success = cleanup_on_success
@@ -264,7 +325,11 @@ class JobSession:
     ) -> JobRecord:
         if self.is_busy:
             raise GuiError("A transcription job is already running.")
-        connection = connection.normalized()
+        local = request.backend == "local"
+        # Local jobs need neither Ray nor S3, so their connection fields are
+        # not validated; remote jobs keep the existing strict normalization.
+        if not local:
+            connection = connection.normalized()
         output_dir = Path(output_dir).expanduser().resolve()
         if output_dir.exists() and not output_dir.is_dir():
             raise GuiError(
@@ -273,16 +338,21 @@ class JobSession:
         if is_nonempty_dir(output_dir) and not replace:
             raise OutputDirNotEmpty(output_dir)
 
-        client = self._client_factory(connection)
+        client = (
+            self._local_client_factory()
+            if local
+            else self._client_factory(connection)
+        )
         record = JobRecord(
             input_path=request.input_path,
             output_dir=output_dir,
+            backend=request.backend,
             request=request.to_dict(),
             replace_output=replace,
             status="SUBMITTING",
             stage="Submitting",
-            ray_address=connection.ray_address,
-            remote_root=connection.remote_root,
+            ray_address="" if local else connection.ray_address,
+            remote_root="" if local else connection.remote_root,
         )
         self.record = record
         self.handle = None
@@ -299,7 +369,7 @@ class JobSession:
 
         self.handle = handle
         record.job_id = handle.job_id
-        record.remote_job_dir = handle.remote_job_dir
+        record.remote_job_dir = getattr(handle, "remote_job_dir", "") or ""
         record.request = {
             "job_id": handle.job_id,
             **handle.request.public_config(),
@@ -547,7 +617,7 @@ class JobSession:
                 record.status = "CANCELLING"
                 record.stage = "Cancelling"
             else:
-                record.warning = "Ray did not confirm the cancellation request."
+                record.warning = "The backend did not confirm the cancellation request."
             record.touch()
 
     async def load_local(self, output_dir: str | Path) -> JobRecord:
