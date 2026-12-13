@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -75,6 +76,9 @@ def _results(count: int) -> list[ChunkResult]:
 
 
 def _stub_stages(monkeypatch, job_dir: Path, chunk_rows: list[dict]) -> dict:
+    # The dependency guard has its own test; keep these stage-focused tests
+    # independent of whether the dev environment has the optional local extra.
+    monkeypatch.setattr(local_runner, "_require_local_deps", lambda: None)
     prepared = {
         "canonical_path": str(job_dir / "work" / "audio" / "16k_mono.wav"),
         "duration": float(len(chunk_rows)),
@@ -204,9 +208,38 @@ def test_run_local_surfaces_missing_backend_hint(
     _stub_stages(monkeypatch, job_dir, _chunk_rows(job_dir, 1))
     monkeypatch.setitem(
         sys.modules,
-        "transcription_pipeline.stages.vllm",
+        "transcription_pipeline.stages.vllm_local",
         None,
     )
 
     with pytest.raises(ImportError, match="uv sync --extra local"):
         local_runner.run_local(request)
+
+
+def test_run_local_requires_local_deps_before_any_stage(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    request, job_dir = _request(tmp_path)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a stage ran before the dependency check")
+
+    monkeypatch.setattr(local_runner, "prepare_audio_impl", forbidden)
+    monkeypatch.setattr(local_runner, "diarize_impl", forbidden)
+    monkeypatch.setattr(local_runner, "chunk_audio_impl", forbidden)
+    monkeypatch.setattr(local_runner, "build_asr_backend", forbidden)
+
+    real_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name, *args, **kwargs):
+        if name == "vllm":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(local_runner.importlib.util, "find_spec", fake_find_spec)
+
+    with pytest.raises(ImportError, match="uv sync --extra local"):
+        local_runner.run_local(request)
+
+    assert not (job_dir / "run").exists()

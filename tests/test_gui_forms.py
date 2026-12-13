@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 
 import pytest
 
 from transcription_pipeline.config import TranscriptionRequest
+from transcription_pipeline.gui import session
 from transcription_pipeline.gui.forms import (
     GuiError,
     JobDraft,
@@ -199,3 +201,27 @@ def test_safe_remove_dir_protects_cwd(
 def test_output_dir_not_empty_error_includes_path(tmp_path: Path) -> None:
     error = OutputDirNotEmpty(tmp_path)
     assert str(tmp_path) in str(error)
+
+
+def test_preflight_reports_local_unavailable_without_vllm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name: str, *args, **kwargs):
+        if name == "vllm":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(session.importlib.util, "find_spec", fake_find_spec)
+    monkeypatch.setattr(
+        "transcription_pipeline.asr.detect_platform", lambda: "rocm"
+    )
+
+    result = session.preflight()
+
+    hint = "uv sync --extra gui --extra local"
+    assert result.local_available is False
+    assert result.can_submit("local") is False
+    assert hint in result.local_detail
+    assert any(hint in warning for warning in result.local_warnings)

@@ -129,11 +129,13 @@ def preflight() -> Preflight:
     if not ray_available:
         warnings.append("The ray package is not installed; jobs cannot be submitted.")
 
-    # Local mode runs in-process and needs neither S3 nor Ray; it only needs a
-    # usable accelerator. detect_platform() imports torch, so guard it in case
-    # the optional local stack is missing.
+    # Local mode runs in-process and needs neither S3 nor Ray; it needs a
+    # usable accelerator plus the optional local dependencies (vLLM).
+    # detect_platform() imports torch, so guard it in case the optional local
+    # stack is missing.
     local_available = False
     local_detail = "not available"
+    local_warning: str | None = None
     try:
         from ..asr import detect_platform
 
@@ -143,6 +145,15 @@ def preflight() -> Preflight:
     else:
         if platform == "cpu":
             local_detail = "no GPU detected (CPU only)"
+        elif importlib.util.find_spec("vllm") is None:
+            local_detail = (
+                "the 'local' dependencies are not installed "
+                "(run `uv sync --extra gui --extra local`)"
+            )
+            local_warning = (
+                "The local backend dependencies are not installed. Install them "
+                "with `uv sync --extra gui --extra local`."
+            )
         else:
             local_available = True
             local_detail = f"{platform} GPU detected"
@@ -150,8 +161,11 @@ def preflight() -> Preflight:
     local_warnings: list[str] = []
     if not local_available:
         local_warnings.append(
-            "No local GPU was detected. The local backend needs ROCm or CUDA "
-            "with the optional local dependencies installed."
+            local_warning
+            or (
+                "No local GPU was detected. The local backend needs ROCm or CUDA "
+                "with the optional local dependencies installed."
+            )
         )
 
     return Preflight(

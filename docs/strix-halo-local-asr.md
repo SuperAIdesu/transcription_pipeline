@@ -39,11 +39,22 @@ Install the optional `local` extra once:
 uv sync --extra local
 ```
 
+If you drive local runs from the GUI, install both extras — the GUI alone does
+not include the per-architecture GPU kernels:
+
+```bash
+uv sync --extra gui --extra local
+```
+
 This pulls vLLM (`0.35.0+rocm101`), torch (`2.13.0+rocm10.1.0`), torchaudio,
 triton, flash-attn, and the per-arch ROCm device packages from the official
 vLLM ROCm wheel index `https://wheels.vllm.ai/rocm/`. Those wheels are wired up
 in `pyproject.toml` through `[[tool.uv.index]]` and `tool.uv.sources`; the
-default resolution is otherwise untouched.
+default resolution is otherwise untouched. The gfx1151 kernel packages ship
+with this extra: a `--extra gui`-only environment has the ROCm torch build but
+no kernels for the GPU, so local diarization fails with
+`torch.AcceleratorError: CUDA error: invalid kernel file`
+(`hipErrorInvalidKernelFile`), and the vLLM engine is absent entirely.
 
 Because uv resolves extras as a union, the single locked environment also
 receives the ROCm torch build in the default (non-extra) environment. On this
@@ -72,10 +83,16 @@ Outputs are written under `runs/jobs/<id>/` and fetched directly from disk.
 
 ### GUI
 
+For local runs, install both extras and launch:
+
 ```bash
-uv sync --extra gui
+uv sync --extra gui --extra local
 uv run --extra gui transcription-gui
 ```
+
+A `--extra gui`-only sync is enough only for remote jobs; selecting the local
+backend there crashes at diarization with `hipErrorInvalidKernelFile` because
+the gfx1151 kernel packages are missing.
 
 In the new-job form, the **Execution backend** select in the Connection section
 switches between remote and local. Local mode disables the Ray/S3 fields and
@@ -164,6 +181,9 @@ distrobox.
 
 ## Troubleshooting
 
+- **`CUDA error: invalid kernel file` / `hipErrorInvalidKernelFile`.** The
+  environment was synced without the `local` extra, so the gfx1151 device
+  packages are missing. Run `uv sync --extra gui --extra local`.
 - **V1 engine crash / instability on `gfx1151`.** The backend already sets
   `enforce_eager=True`, `max_num_seqs=1`, and `max_model_len=4096`, which
   mitigate the known V1-engine instability. Do not re-enable CUDA graphs or

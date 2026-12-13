@@ -86,9 +86,11 @@ uv sync --extra local
 ```
 
 This pulls vLLM (`0.35.0+rocm101`), the ROCm torch build, and the per-arch
-device packages from the official vLLM ROCm wheel index. The default ASR model
-is unchanged (`Qwen/Qwen3-ASR-1.7B`; override with `--asr-model`). Set
-`HF_TOKEN` if the model is gated.
+device packages from the official vLLM ROCm wheel index. If you use the GUI for
+local runs, install both extras (`uv sync --extra gui --extra local`); a
+`--extra gui`-only sync lacks the gfx1151 kernels and crashes at diarization.
+The default ASR model is unchanged (`Qwen/Qwen3-ASR-1.7B`; override with
+`--asr-model`). Set `HF_TOKEN` if the model is gated.
 
 Known limitation: word-level alignment is **not** available locally. The local
 backend emits segment-level timings (`alignment="segment"`) because the

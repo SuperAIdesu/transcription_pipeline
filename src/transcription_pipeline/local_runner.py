@@ -12,6 +12,7 @@ downloaded from or uploaded to S3.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 from pathlib import Path
 
@@ -25,6 +26,23 @@ from .tasks import chunk_audio_impl, diarize_impl, prepare_audio_impl
 logger = logging.getLogger(__name__)
 
 _LOG_INTERVAL = 100
+
+
+def _require_local_deps() -> None:
+    """Fail fast when the optional ``local`` dependencies are missing.
+
+    An environment synced without the ``local`` extra would otherwise run
+    audio preparation and diarization first and only then crash deep inside
+    pyannote with a confusing GPU kernel error (for example a partial ROCm
+    install without the per-architecture device packages). Checking here turns
+    that into the actionable installation hint before any stage runs.
+    """
+    if importlib.util.find_spec("vllm") is None:
+        raise ImportError(
+            "The local backend requires the optional 'local' dependencies. "
+            "Install them with `uv sync --extra local` (when running the GUI, "
+            "use `uv sync --extra gui --extra local`)."
+        )
 
 
 def _transcribe_chunks_local(
@@ -86,6 +104,8 @@ def run_local(request: TranscriptionRequest) -> Path:
 
     Returns the run directory containing the final artifacts.
     """
+    _require_local_deps()
+
     if not request.job_id:
         raise ValueError("job_id is required")
     if not request.job_dir:
