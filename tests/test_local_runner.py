@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -243,3 +244,88 @@ def test_run_local_requires_local_deps_before_any_stage(
         local_runner.run_local(request)
 
     assert not (job_dir / "run").exists()
+
+
+def test_run_local_writes_live_progress(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    request, job_dir = _request(tmp_path, batch_size=2)
+    chunk_rows = _chunk_rows(job_dir, 5)
+    prepared = _stub_stages(monkeypatch, job_dir, chunk_rows)
+    stages: list[str] = []
+
+    def prepare(*args, **kwargs):
+        stages.append(read_json(job_dir / "job.json")["stage"])
+        return prepared
+
+    def diarize(*args, **kwargs):
+        stages.append(read_json(job_dir / "job.json")["stage"])
+        return _diarization()
+
+    def chunk(*args, **kwargs):
+        stages.append(read_json(job_dir / "job.json")["stage"])
+        return chunk_rows
+
+    monkeypatch.setattr(local_runner, "prepare_audio_impl", prepare)
+    monkeypatch.setattr(local_runner, "diarize_impl", diarize)
+    monkeypatch.setattr(local_runner, "chunk_audio_impl", chunk)
+
+    snapshots: list[dict] = []
+
+    class ProgressBackend(FakeBackend):
+        def transcribe(self, chunks, language, context=""):
+            snapshots.append(read_json(job_dir / "job.json"))
+            return super().transcribe(chunks, language, context)
+
+    backend = ProgressBackend(_results(5))
+    monkeypatch.setattr(
+        local_runner, "build_asr_backend", lambda req: backend
+    )
+
+    local_runner.run_local(request)
+
+    assert stages == ["prepare", "diarize", "chunk"]
+    assert [snapshot["stage"] for snapshot in snapshots] == [
+        "transcribe",
+        "transcribe",
+        "transcribe",
+    ]
+    assert [snapshot["chunks_done"] for snapshot in snapshots] == [0, 2, 4]
+    assert [snapshot["chunks_total"] for snapshot in snapshots] == [5, 5, 5]
+
+    final = read_json(job_dir / "job.json")
+    assert final["status"] == "succeeded"
+    assert final["stage"] == "assemble"
+    assert final["chunks_done"] == 5
+    assert final["chunks_total"] == 5
+
+
+def test_run_local_cancel_between_stages_marks_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    request, job_dir = _request(tmp_path)
+    chunk_rows = _chunk_rows(job_dir, 2)
+    prepared = _stub_stages(monkeypatch, job_dir, chunk_rows)
+    cancel = threading.Event()
+    diarize_calls: list[bool] = []
+
+    def prepare(*args, **kwargs):
+        cancel.set()
+        return prepared
+
+    def diarize(*args, **kwargs):
+        diarize_calls.append(True)
+        return _diarization()
+
+    monkeypatch.setattr(local_runner, "prepare_audio_impl", prepare)
+    monkeypatch.setattr(local_runner, "diarize_impl", diarize)
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        local_runner.run_local(request, cancel=cancel)
+
+    assert diarize_calls == []
+    record = read_json(job_dir / "job.json")
+    assert record["status"] == "failed"
+    assert "cancelled" in record["error"]

@@ -13,8 +13,15 @@ class FakeLocalHandle:
     def __init__(self, request: TranscriptionRequest) -> None:
         self.request = request
         self.job_id = request.job_id or "local-job"
+        self.wait_calls: list[float | None] = []
 
     def status_value(self) -> str:
+        return "SUCCEEDED"
+
+    def wait(
+        self, timeout: float | None = None, poll_interval: float = 0.1
+    ) -> str:
+        self.wait_calls.append(timeout)
         return "SUCCEEDED"
 
     def logs(self) -> str:
@@ -59,11 +66,14 @@ class StubLocalClient:
     def __init__(self, jobs_root="runs") -> None:
         self.jobs_root = jobs_root
         self.requests: list[TranscriptionRequest] = []
+        self.handles: list[FakeLocalHandle] = []
         StubLocalClient.instances.append(self)
 
     def submit(self, request: TranscriptionRequest) -> FakeLocalHandle:
         self.requests.append(request)
-        return FakeLocalHandle(request)
+        handle = FakeLocalHandle(request)
+        self.handles.append(handle)
+        return handle
 
 
 class StubRayClient:
@@ -116,7 +126,33 @@ def test_backend_local_selects_local_client(
     assert len(StubLocalClient.instances) == 1
     request = StubLocalClient.instances[0].requests[0]
     assert request.backend == "local"
+    handle = StubLocalClient.instances[0].handles[0]
+    assert handle.wait_calls == [None]
     assert (output_dir / "transcript.txt").is_file()
+
+
+def test_backend_local_passes_timeout_to_wait(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli, "LocalTranscriptionClient", StubLocalClient)
+    monkeypatch.setattr(cli, "RayTranscriptionClient", _forbidden)
+    monkeypatch.delenv("TRANSCRIPTION_BACKEND", raising=False)
+
+    code = cli.main(
+        [
+            "--backend",
+            "local",
+            "--timeout",
+            "7",
+            str(tmp_path / "a.wav"),
+            "-o",
+            str(tmp_path / "out"),
+        ]
+    )
+
+    assert code == 0
+    handle = StubLocalClient.instances[0].handles[0]
+    assert handle.wait_calls == [7.0]
 
 
 def test_default_backend_is_remote(monkeypatch, tmp_path: Path) -> None:

@@ -144,7 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout",
         type=float,
-        help="Job timeout in seconds (remote backend only)",
+        help="Job timeout in seconds",
     )
     parser.add_argument("--force", action="store_true", help="Replace the local output directory")
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
@@ -275,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.backend == "local":
-            status_value = handle.status_value()
+            status_value = handle.wait(timeout=args.timeout)
             succeeded = status_value == "SUCCEEDED"
         else:
             from ray.job_submission import JobStatus

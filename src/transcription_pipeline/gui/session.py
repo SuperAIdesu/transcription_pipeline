@@ -76,6 +76,19 @@ class ConnectionSettings:
 
 _HF_WARNING = "HF_TOKEN is not set. Gated diarization models may fail to load."
 
+_LOCAL_STAGE_LABELS = {
+    "prepare": "Preparing audio",
+    "diarize": "Diarizing",
+    "chunk": "Chunking",
+    "transcribe": "Transcribing",
+    "assemble": "Assembling",
+}
+
+
+def _read_status_and_progress(handle: Any) -> tuple[str, dict[str, Any]]:
+    """Read status and live progress in one worker-thread hop."""
+    return handle.status_value(), handle.progress()
+
 
 @dataclass(frozen=True, slots=True)
 class Preflight:
@@ -230,6 +243,8 @@ class JobRecord:
     fetched: bool = False
     cleaned: bool = False
     replace_output: bool = False
+    chunks_done: int | None = None
+    chunks_total: int | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     completed_at: datetime | None = None
@@ -429,10 +444,18 @@ class JobSession:
                     or now - self._last_log_fetch >= self._log_interval
                 )
                 async with self._lock:
+                    progress_reader = getattr(handle, "progress", None)
                     try:
-                        status = normalize_status(
-                            await asyncio.to_thread(handle.status_value)
-                        )
+                        if callable(progress_reader):
+                            raw_status, progress = await asyncio.to_thread(
+                                _read_status_and_progress, handle
+                            )
+                        else:
+                            raw_status = await asyncio.to_thread(
+                                handle.status_value
+                            )
+                            progress = None
+                        status = normalize_status(raw_status)
                     except Exception as error:  # noqa: BLE001 - transient or lost job
                         record.warning = f"Could not read the job status: {error}"
                         record.touch()
@@ -498,7 +521,20 @@ class JobSession:
                         record.touch()
                         return
 
-                    record.stage = parse_stage(record.logs, record.status)
+                    if progress:
+                        record.chunks_done = progress.get("chunks_done")
+                        record.chunks_total = progress.get("chunks_total")
+                        progress_stage = _LOCAL_STAGE_LABELS.get(
+                            str(progress.get("stage") or "").strip().lower()
+                        )
+                        if progress_stage is not None:
+                            record.stage = progress_stage
+                        else:
+                            record.stage = parse_stage(
+                                record.logs, record.status
+                            )
+                    else:
+                        record.stage = parse_stage(record.logs, record.status)
                     record.touch()
         except asyncio.CancelledError:
             raise

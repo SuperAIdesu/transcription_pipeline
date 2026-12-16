@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -225,3 +227,154 @@ def test_preflight_reports_local_unavailable_without_vllm(
     assert result.can_submit("local") is False
     assert hint in result.local_detail
     assert any(hint in warning for warning in result.local_warnings)
+
+
+class _ProgressHandle:
+    def __init__(
+        self,
+        request: TranscriptionRequest,
+        *,
+        status: str = "RUNNING",
+        progress: dict | None = None,
+        logs: str = "",
+    ) -> None:
+        self.request = request
+        self.job_id = request.job_id
+        self.remote_job_dir = request.job_dir
+        self._status = status
+        self._progress = dict(progress or {})
+        self._logs = logs
+
+    def status_value(self) -> str:
+        return self._status
+
+    def progress(self) -> dict:
+        return dict(self._progress)
+
+    def logs(self) -> str:
+        return self._logs
+
+    def fetch(self, local_dir: str | Path) -> Path:
+        target = Path(local_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def cleanup(self, *, delete_s3: bool = True, delete_remote: bool = True) -> None:
+        pass
+
+
+class _RemoteHandle:
+    def __init__(
+        self,
+        request: TranscriptionRequest,
+        *,
+        status: str = "RUNNING",
+        logs: str = "",
+    ) -> None:
+        self.request = request
+        self.job_id = request.job_id
+        self.remote_job_dir = request.job_dir
+        self._status = status
+        self._logs = logs
+
+    def status_value(self) -> str:
+        return self._status
+
+    def logs(self) -> str:
+        return self._logs
+
+    def fetch(self, local_dir: str | Path) -> Path:
+        target = Path(local_dir)
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def cleanup(self, *, delete_s3: bool = True, delete_remote: bool = True) -> None:
+        pass
+
+
+class _FakeClient:
+    def __init__(self, handle) -> None:
+        self.handle = handle
+
+    def submit(self, request: TranscriptionRequest):
+        submitted = replace(
+            request,
+            job_id="job-live",
+            job_dir="/tmp/job-live",
+        )
+        self.handle.request = submitted
+        self.handle.job_id = submitted.job_id
+        self.handle.remote_job_dir = submitted.job_dir
+        return self.handle
+
+
+async def _poll_until_stage(session, stage: str) -> None:
+    for _ in range(300):
+        record = session.record
+        if record is not None and record.stage == stage:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"stage never reached {stage!r}")
+
+
+def test_poller_applies_local_progress(tmp_path: Path) -> None:
+    request = TranscriptionRequest(
+        input_path="/data/meeting.mp3", backend="local"
+    )
+    handle = _ProgressHandle(
+        request,
+        progress={"stage": "transcribe", "chunks_done": 2, "chunks_total": 5},
+    )
+    client = _FakeClient(handle)
+    job = session.JobSession(
+        client_factory=lambda _connection: client,
+        local_client_factory=lambda: client,
+        poll_interval=0.01,
+        log_interval=0.0,
+    )
+
+    async def scenario():
+        await job.submit(
+            request, tmp_path / "out", session.ConnectionSettings()
+        )
+        await _poll_until_stage(job, "Transcribing")
+        record = job.record
+        await job.shutdown()
+        return record
+
+    record = asyncio.run(scenario())
+    assert record is not None
+    assert record.status == "RUNNING"
+    assert record.stage == "Transcribing"
+    assert record.chunks_done == 2
+    assert record.chunks_total == 5
+
+
+def test_poller_leaves_remote_handles_unchanged(tmp_path: Path) -> None:
+    request = TranscriptionRequest(input_path="/data/meeting.mp3")
+    handle = _RemoteHandle(
+        request,
+        logs="INFO preparing audio\nINFO running diarization\n",
+    )
+    client = _FakeClient(handle)
+    job = session.JobSession(
+        client_factory=lambda _connection: client,
+        poll_interval=0.01,
+        log_interval=0.0,
+    )
+
+    async def scenario():
+        await job.submit(
+            request, tmp_path / "out", session.ConnectionSettings()
+        )
+        await _poll_until_stage(job, "Diarizing")
+        record = job.record
+        await job.shutdown()
+        return record
+
+    record = asyncio.run(scenario())
+    assert record is not None
+    assert record.status == "RUNNING"
+    assert record.stage == "Diarizing"
+    assert record.chunks_done is None
+    assert record.chunks_total is None

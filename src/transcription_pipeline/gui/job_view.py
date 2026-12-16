@@ -17,6 +17,12 @@ from .stages import (
 from .transcript import format_duration
 from .transcript_view import build_transcript_view
 
+# Live stage labels that differ from the shared step names. Local runs report
+# "Preparing audio" for the same work as the "Preparing" step, and "Assembling"
+# happens where remote jobs upload their artifacts, so both are mapped to the
+# step they correspond to; the live panel still shows the precise label.
+_STEP_ALIASES = {"Preparing audio": "Preparing", "Assembling": "Uploading"}
+
 
 def _format_value(value: Any) -> str:
     if value is None:
@@ -60,11 +66,14 @@ async def _confirm_abandon_remote(record: JobRecord) -> str:
 
 
 @contextmanager
-def _daisy_collapse(title: str, *, classes: str = ""):
+def _daisy_collapse(title: str, *, classes: str = "", expanded: bool = False):
     """A daisyUI collapse built on native details/summary elements."""
-    with ui.element("details").classes(
+    details = ui.element("details").classes(
         f"collapse collapse-arrow bg-transparent w-full {classes}"
-    ):
+    )
+    if expanded:
+        details.props("open")
+    with details:
         with ui.element("summary").classes(
             "collapse-title px-0 py-2 text-sm font-semibold"
         ):
@@ -85,6 +94,7 @@ class JobView:
         self.on_new_job = on_new_job
         self._banner_key: tuple[Any, Any] | None = None
         self._last_logs: str | None = None
+        self._last_tail: str | None = None
         self._transcript_key: Any = None
         self._placeholder_key: Any = None
         self._last_artifacts: tuple[str, ...] | None = None
@@ -97,6 +107,7 @@ class JobView:
         self._build_header()
         self._build_actions()
         self._build_steps()
+        self._build_live_panel()
         self._build_tabs()
         self.tick()
         ui.timer(1.0, self.tick)
@@ -192,6 +203,47 @@ class JobView:
                 with ui.element("li").classes("step") as item:
                     ui.label(name).classes("text-xs")
                     self.step_items.append(item)
+
+    def _build_live_panel(self) -> None:
+        """The live monitor shown while a job runs (and after a local failure)."""
+        with ui.element("section").classes(
+            "sheet p-4 sm:p-5 w-full flex flex-col gap-3"
+        ) as self.live_panel:
+            with ui.row().classes("w-full items-center gap-3 flex-wrap"):
+                with ui.element("div").classes("eq shrink-0") as self.live_signal:
+                    for _ in range(5):
+                        ui.element("span")
+                self.live_stage_label = ui.label("").classes(
+                    "text-base font-semibold tracking-tight"
+                )
+                self.live_backend_badge = ui.label("").classes(
+                    "badge badge-sm badge-outline mono shrink-0"
+                )
+                self.live_elapsed_label = ui.label("").classes(
+                    "mono text-sm muted shrink-0"
+                )
+            with ui.row().classes("w-full items-center gap-3"):
+                self.live_progress = (
+                    ui.linear_progress(value=0.0, size="8px", show_value=False)
+                    .props("track-color=base-300")
+                    .classes("grow")
+                    .style("border-radius: 9999px")
+                )
+                self.live_chunks_label = ui.label("").classes(
+                    "mono text-xs muted shrink-0"
+                )
+            self.live_cancel_button = (
+                ui.button(
+                    "Cancel job",
+                    color=None,
+                    icon="stop_circle",
+                    on_click=self._cancel,
+                )
+                .props("flat no-caps")
+                .classes("btn btn-outline btn-warning btn-sm self-end")
+            )
+            self.live_tail_container = ui.column().classes("w-full")
+        self.live_panel.set_visibility(False)
 
     def _build_tabs(self) -> None:
         with ui.tabs().classes("tabs tabs-line w-full") as tabs:
@@ -322,6 +374,7 @@ class JobView:
         self.paths_label.set_text("\n".join(parts) or "—")
         self._update_banner()
         self._update_steps()
+        self._update_live_panel()
         self._update_actions()
         self._update_logs()
         self._update_transcript()
@@ -350,18 +403,81 @@ class JobView:
 
     def _update_steps(self) -> None:
         record = self.record
-        current = stage_index(record.stage)
+        current = stage_index(_STEP_ALIASES.get(record.stage, record.stage))
         for index, item in enumerate(self.step_items):
             classes = "step"
             if current >= 0 and index <= current:
                 classes += " step-primary"
             item.classes(replace=classes)
 
+    def _update_live_panel(self) -> None:
+        record = self.record
+        live = record.mode == "remote" and record.is_busy
+        # Keep the monitor around after a local failure so the log tail stays
+        # readable next to the error banner.
+        failed_local = (
+            record.mode == "remote"
+            and record.backend == "local"
+            and record.stage == "Failed"
+        )
+        self.live_panel.set_visibility(live or failed_local)
+        if not (live or failed_local):
+            return
+
+        self.live_signal.set_visibility(record.is_active)
+        self.live_stage_label.set_text(record.stage or status_label(record.status))
+        self.live_backend_badge.set_text(
+            "Local GPU" if record.backend == "local" else "Ray cluster"
+        )
+        self.live_elapsed_label.set_text(format_duration(record.elapsed_seconds))
+
+        self.live_progress.set_visibility(live)
+        self.live_chunks_label.set_text("")
+        if live:
+            total = record.chunks_total or 0
+            done = record.chunks_done or 0
+            if total > 0 and record.stage == "Transcribing":
+                self.live_progress.props(remove="indeterminate")
+                self.live_progress.set_value(min(1.0, done / total))
+                self.live_chunks_label.set_text(f"chunk {done}/{total}")
+            else:
+                self.live_progress.props("indeterminate")
+
+        self.live_cancel_button.set_visibility(
+            live and record.backend == "local" and record.is_active
+        )
+        self.live_cancel_button.set_enabled(record.status != "CANCELLING")
+
+        self._update_live_tail(visible=record.backend == "local")
+
+    def _update_live_tail(self, *, visible: bool) -> None:
+        record = self.record
+        if not visible:
+            return
+        lines = [line for line in (record.logs or "").splitlines() if line.strip()]
+        tail = "\n".join(lines[-15:])
+        if tail == self._last_tail:
+            return
+        self._last_tail = tail
+        self.live_tail_container.clear()
+        with self.live_tail_container:
+            if tail:
+                with _daisy_collapse("Recent log lines"):
+                    ui.label(tail).classes(
+                        "mono text-xs whitespace-pre-wrap break-all bg-base-200 "
+                        "rounded-box p-3"
+                    ).style("max-height: 12rem; overflow: auto")
+            elif record.is_busy:
+                ui.label("Waiting for pipeline output…").classes("note")
+
     def _update_actions(self) -> None:
         record = self.record
         remote = record.mode == "remote"
         busy = record.is_busy
-        self.cancel_button.set_visibility(remote and record.is_active)
+        # Local jobs offer cancellation inside the live panel instead of here.
+        self.cancel_button.set_visibility(
+            remote and record.backend != "local" and record.is_active
+        )
         self.cancel_button.set_enabled(record.status != "CANCELLING")
         self.fetch_button.set_visibility(remote and record.can_fetch)
         self.cleanup_button.set_visibility(self.session.can_cleanup)

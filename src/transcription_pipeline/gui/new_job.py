@@ -204,14 +204,16 @@ def build_new_job_form(
                             .props(f'accept="{ACCEPT_AUDIO}" flat no-thumbnails hide-upload-btn')
                             .classes("dropzone")
                         )
-                        with uploader.add_slot("list"):
-                            with ui.column().classes("items-center gap-3 w-full"):
-                                with ui.element("div").classes("eq eq--static eq--lg"):
-                                    for _ in range(5):
-                                        ui.element("span")
-                                ui.label("Drop audio or browse").classes(
-                                    "text-sm muted"
-                                )
+                        with (
+                            uploader.add_slot("list"),
+                            ui.column().classes("items-center gap-3 w-full"),
+                        ):
+                            with ui.element("div").classes("eq eq--static eq--lg"):
+                                for _ in range(5):
+                                    ui.element("span")
+                            ui.label("Drop audio or browse").classes(
+                                "text-sm muted"
+                            )
                     ui.button(
                         "Use a cluster path instead"
                         if state["mode"] == "upload"
@@ -492,18 +494,20 @@ def build_new_job_form(
                 "collapse-title px-0 py-2 text-sm font-medium muted"
             ):
                 ui.label("Open local results")
-            with ui.element("div").classes("collapse-content px-0"):
-                with ui.row().classes("w-full items-end gap-2 pt-1"):
-                    local_dir = (
-                        ui.input("Local run directory", placeholder="runs/meeting")
-                        .props("outlined dense")
-                        .classes("grow")
-                    )
-                    ui.button(
-                        "Open",
-                        color=None,
-                        on_click=lambda: _open_local(),
-                    ).props("flat no-caps").classes("btn btn-ghost")
+            with (
+                ui.element("div").classes("collapse-content px-0"),
+                ui.row().classes("w-full items-end gap-2 pt-1"),
+            ):
+                local_dir = (
+                    ui.input("Local run directory", placeholder="runs/meeting")
+                    .props("outlined dense")
+                    .classes("grow")
+                )
+                ui.button(
+                    "Open",
+                    color=None,
+                    on_click=lambda: _open_local(),
+                ).props("flat no-caps").classes("btn btn-ghost")
 
     def collect_draft() -> JobDraft:
         if state["mode"] == "path":
@@ -542,6 +546,9 @@ def build_new_job_form(
         return connection.normalized()
 
     async def _submit() -> None:
+        if session.is_busy:
+            ui.notify("A transcription job is already running.", type="warning")
+            return
         submit.disable()
         submit.props("loading")
         refresh_view = False
@@ -562,15 +569,27 @@ def build_new_job_form(
             )
             refresh_view = True
             discard_staged()
-            ui.notify("Transcription job submitted.", type="positive")
+            if request.backend == "local":
+                ui.notify("Local transcription started.", type="positive")
+            else:
+                ui.notify("Transcription job submitted.", type="positive")
         except Exception as error:  # noqa: BLE001 - shown to the user
             ui.notify(str(error), type="negative", multi_line=True)
             refresh_view = session.record is not None
         finally:
             with suppress(Exception):
                 if not submit.is_deleted:
-                    submit.enable()
-                    submit.props(remove="loading")
+                    if refresh_view or session.is_busy:
+                        # The running job takes over the view; settle the button
+                        # in its disabled state instead of flashing enabled.
+                        submit.props(remove="loading")
+                        submit.disable()
+                        submit_hint.set_text(
+                            "A transcription job is already running."
+                        )
+                    else:
+                        submit.props(remove="loading")
+                        sync_backend()
             if refresh_view:
                 refresh()
 
